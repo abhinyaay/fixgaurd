@@ -207,6 +207,17 @@ export async function runScan(
         console.log(chalk.gray(`   Patches Applied: ${result.patchesApplied.length}`));
         console.log(chalk.gray(`   Patches Proposed: ${result.patchesProposed.length}`));
 
+        // Feedback link
+        console.log(chalk.cyan('\n💬 Feedback: https://prooffix.dev/feedback'));
+        console.log(chalk.gray(`   Or email: feedback@prooffix.dev\n`));
+
+        // Log the feedback link
+        logger.info('Scan completed', {
+            runId,
+            findings: result.findings.length,
+            feedbackUrl: 'https://prooffix.dev/feedback'
+        });
+
     } catch (error) {
         logger.error('Scan failed', { error: error instanceof Error ? error.message : String(error) });
         result.exitCode = 1;
