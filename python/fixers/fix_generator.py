@@ -27,7 +27,7 @@ class Patch:
 
 # Fix templates for common issues
 FIX_TEMPLATES = {
-    # ESLint fixes
+    # ESLint fixes - JavaScript/TypeScript
     "no-unused-vars": {
         "description": "Remove unused variable",
         "confidence": 0.95,
@@ -54,8 +54,43 @@ FIX_TEMPLATES = {
         "confidence": 0.95,
         "fix_type": "strict_equality"
     },
+    "prefer-const": {
+        "description": "Use const instead of let for never-reassigned variables",
+        "confidence": 0.98,
+        "fix_type": "let_to_const"
+    },
+    "no-var": {
+        "description": "Use let or const instead of var",
+        "confidence": 0.95,
+        "fix_type": "var_to_let"
+    },
+    "no-trailing-spaces": {
+        "description": "Remove trailing whitespace",
+        "confidence": 0.99,
+        "fix_type": "trim_trailing"
+    },
+    "no-multiple-empty-lines": {
+        "description": "Remove extra blank lines",
+        "confidence": 0.95,
+        "fix_type": "remove_line"
+    },
+    "indent": {
+        "description": "Fix indentation",
+        "confidence": 0.85,
+        "fix_type": "fix_indent"
+    },
+    "comma-dangle": {
+        "description": "Add trailing comma",
+        "confidence": 0.95,
+        "fix_type": "add_trailing_comma"
+    },
+    "@typescript-eslint/no-unused-vars": {
+        "description": "Remove unused TypeScript variable",
+        "confidence": 0.95,
+        "fix_type": "remove_line"
+    },
     
-    # Python fixes (Ruff)
+    # Python fixes (Ruff/Flake8)
     "E501": {
         "description": "Line too long - manual review needed",
         "confidence": 0.3,
@@ -71,12 +106,52 @@ FIX_TEMPLATES = {
         "confidence": 0.90,
         "fix_type": "remove_line"
     },
+    "E302": {
+        "description": "Add blank lines after function/class definition",
+        "confidence": 0.95,
+        "fix_type": "add_blank_line"
+    },
+    "E303": {
+        "description": "Remove extra blank lines",
+        "confidence": 0.95,
+        "fix_type": "remove_line"
+    },
+    "W291": {
+        "description": "Remove trailing whitespace",
+        "confidence": 0.99,
+        "fix_type": "trim_trailing"
+    },
+    "W292": {
+        "description": "Add newline at end of file",
+        "confidence": 0.99,
+        "fix_type": "add_final_newline"
+    },
+    "E711": {
+        "description": "Use 'is None' instead of '== None'",
+        "confidence": 0.98,
+        "fix_type": "none_comparison"
+    },
+    "E712": {
+        "description": "Use 'is True/False' instead of '== True/False'",
+        "confidence": 0.95,
+        "fix_type": "bool_comparison"
+    },
     
     # Security fixes
     "secret-detection": {
         "description": "Move secret to environment variable",
         "confidence": 0.7,
         "fix_type": "env_variable"
+    },
+    "sql-injection": {
+        "description": "Use parameterized query",
+        "confidence": 0.6,
+        "fix_type": "manual"
+    },
+    "xss": {
+        "description": "Sanitize user input",
+        "confidence": 0.6,
+        "fix_type": "manual"
     },
 }
 

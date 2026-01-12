@@ -114,7 +114,7 @@ export async function applyPatches(patches: Patch[]): Promise<void> {
 }
 
 /**
- * Apply a single patch
+ * Apply a single patch using unified diff format
  */
 async function applyPatch(patch: Patch): Promise<void> {
     const filePath = path.resolve(patch.file);
@@ -123,13 +123,105 @@ async function applyPatch(patch: Patch): Promise<void> {
         throw new Error(`File not found: ${filePath}`);
     }
 
-    // For now, we expect the diff to be in unified format
-    // In a real implementation, we'd use a proper patch library
-    // For MVP, we'll apply the replacement content directly if provided
+    // Read the current file content
+    const originalContent = fs.readFileSync(filePath, 'utf-8');
+    const originalLines = originalContent.split('\n');
 
-    // TODO: Implement proper unified diff application
-    // For now, log that we would apply the patch
-    logger.debug('Would apply patch', { file: patch.file, description: patch.description });
+    // Backup the original file before modification
+    const backupPath = `${filePath}.prooffix-backup`;
+    fs.writeFileSync(backupPath, originalContent);
+
+    try {
+        // Parse and apply the unified diff
+        const newContent = applyUnifiedDiff(originalLines, patch.diff);
+
+        // Write the modified content
+        fs.writeFileSync(filePath, newContent.join('\n'));
+
+        // Remove backup on success
+        if (fs.existsSync(backupPath)) {
+            fs.unlinkSync(backupPath);
+        }
+
+        logger.debug('Patch applied successfully', { file: patch.file, description: patch.description });
+    } catch (error) {
+        // Restore from backup on failure
+        if (fs.existsSync(backupPath)) {
+            fs.copyFileSync(backupPath, filePath);
+            fs.unlinkSync(backupPath);
+        }
+        throw error;
+    }
+}
+
+/**
+ * Parse and apply a unified diff to lines of content
+ */
+function applyUnifiedDiff(originalLines: string[], diff: string): string[] {
+    const lines = [...originalLines];
+    const diffLines = diff.split('\n');
+
+    let lineOffset = 0;
+    let currentHunk: { start: number; deleteCount: number; additions: string[] } | null = null;
+
+    for (const diffLine of diffLines) {
+        // Skip headers
+        if (diffLine.startsWith('---') || diffLine.startsWith('+++')) {
+            continue;
+        }
+
+        // Parse hunk header: @@ -start,count +start,count @@
+        const hunkMatch = diffLine.match(/@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/);
+        if (hunkMatch) {
+            // Apply previous hunk if exists
+            if (currentHunk) {
+                applyHunk(lines, currentHunk, lineOffset);
+                lineOffset += currentHunk.additions.length - currentHunk.deleteCount;
+            }
+
+            currentHunk = {
+                start: parseInt(hunkMatch[1], 10) - 1, // 0-indexed
+                deleteCount: parseInt(hunkMatch[2] || '1', 10),
+                additions: []
+            };
+            continue;
+        }
+
+        if (!currentHunk) continue;
+
+        // Parse diff content
+        if (diffLine.startsWith('-')) {
+            // Line to delete - just track count (already in deleteCount)
+            continue;
+        } else if (diffLine.startsWith('+')) {
+            // Line to add
+            currentHunk.additions.push(diffLine.substring(1));
+        } else if (diffLine.startsWith(' ')) {
+            // Context line - add as-is
+            currentHunk.additions.push(diffLine.substring(1));
+        }
+    }
+
+    // Apply final hunk
+    if (currentHunk) {
+        applyHunk(lines, currentHunk, lineOffset);
+    }
+
+    return lines;
+}
+
+/**
+ * Apply a single hunk to the lines array
+ */
+function applyHunk(
+    lines: string[],
+    hunk: { start: number; deleteCount: number; additions: string[] },
+    offset: number
+): void {
+    const actualStart = hunk.start + offset;
+
+    // Remove the lines that should be deleted and insert new ones
+    lines.splice(actualStart, hunk.deleteCount, ...hunk.additions);
 }
 
 /**

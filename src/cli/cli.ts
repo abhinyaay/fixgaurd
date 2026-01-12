@@ -33,6 +33,8 @@ program
     .option('--mode <mode>', 'Execution mode: observe, safe-fix, guided-refactor, ci', 'observe')
     .option('--ci', 'CI mode: strict, non-interactive, no auto-fix')
     .option('--config <path>', 'Path to configuration file')
+    .option('-v, --verbose', 'Show detailed output')
+    .option('-q, --quiet', 'Suppress non-essential output')
     .action(async (path: string, options) => {
         try {
             // Determine execution mode

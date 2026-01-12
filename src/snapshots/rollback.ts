@@ -23,12 +23,46 @@ export interface RollbackOptions {
  * Rollback changes from a specific run
  */
 export async function rollback(runId: string, options: RollbackOptions = {}): Promise<RollbackResult> {
-    const cwd = process.cwd();
-    const snapshotDir = path.join(cwd, '.prooffix', 'snapshots');
-    const metadataPath = path.join(snapshotDir, `${runId}.json`);
+    // Search for snapshot in multiple locations
+    const searchPaths = [
+        process.cwd(),
+        path.join(process.cwd(), '.prooffix', 'snapshots')
+    ];
+
+    // Also check log files to find the target path
+    const logPath = path.join(process.cwd(), '.prooffix', 'logs', `${runId}.json`);
+    if (fs.existsSync(logPath)) {
+        try {
+            const logData = JSON.parse(fs.readFileSync(logPath, 'utf-8'));
+            const snapshotEntry = logData.find((e: Record<string, unknown>) =>
+                e.action === 'Snapshot created' && e.details
+            );
+            if (snapshotEntry?.details?.targetPath) {
+                searchPaths.unshift(snapshotEntry.details.targetPath);
+            }
+        } catch {
+            // Ignore parse errors
+        }
+    }
+
+    let metadataPath: string | null = null;
+    let snapshotDir: string | null = null;
+
+    for (const basePath of searchPaths) {
+        const possibleDir = basePath.endsWith('snapshots')
+            ? basePath
+            : path.join(basePath, '.prooffix', 'snapshots');
+        const possiblePath = path.join(possibleDir, `${runId}.json`);
+
+        if (fs.existsSync(possiblePath)) {
+            metadataPath = possiblePath;
+            snapshotDir = possibleDir;
+            break;
+        }
+    }
 
     // Check if snapshot exists
-    if (!fs.existsSync(metadataPath)) {
+    if (!metadataPath || !snapshotDir) {
         return {
             success: false,
             filesRestored: 0,
@@ -41,7 +75,7 @@ export async function rollback(runId: string, options: RollbackOptions = {}): Pr
         const patchCount = metadata.patches?.length || 0;
 
         if (options.dryRun) {
-            logger.info('Dry run - would rollback', { runId, patchCount });
+            logger.info('Dry run - would rollback', { runId, patchCount, targetPath: metadata.targetPath });
             return {
                 success: true,
                 filesRestored: patchCount,
@@ -49,7 +83,7 @@ export async function rollback(runId: string, options: RollbackOptions = {}): Pr
             };
         }
 
-        // Perform the rollback
+        // Perform the rollback using the stored target path
         await revertToSnapshot(runId);
         logger.logRollback(runId, true);
 
