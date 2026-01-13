@@ -396,3 +396,97 @@ export class GroqProvider implements AIProvider {
         return data.choices[0]?.message?.content || '';
     }
 }
+
+/**
+ * Get setup instructions for an AI provider
+ */
+export function getSetupInstructions(provider: string): string {
+    const instructions: Record<string, string> = {
+        ollama: `
+┌─────────────────────────────────────────────────────────────┐
+│  OPTION 1: Ollama (Local, Free) - RECOMMENDED              │
+├─────────────────────────────────────────────────────────────┤
+│                                                             │
+│  # Step 1: Install Ollama                                   │
+│  curl -fsSL https://ollama.com/install.sh | sh              │
+│                                                             │
+│  # Step 2: Start the Ollama server                          │
+│  ollama serve                                               │
+│                                                             │
+│  # Step 3: Pull a model (one-time, ~4GB download)           │
+│  ollama pull codellama                                      │
+│                                                             │
+│  # Step 4: Retry the command                                │
+│  prooffix heal .                                            │
+│                                                             │
+└─────────────────────────────────────────────────────────────┘`,
+
+        openai: `
+┌─────────────────────────────────────────────────────────────┐
+│  OPTION 2: OpenAI (Cloud, Paid)                             │
+├─────────────────────────────────────────────────────────────┤
+│                                                             │
+│  # Step 1: Get API key from https://platform.openai.com    │
+│                                                             │
+│  # Step 2: Set environment variable                         │
+│  export OPENAI_API_KEY=sk-your-key-here                     │
+│                                                             │
+│  # Step 3: Run with OpenAI provider                         │
+│  prooffix heal . --ai-provider=openai                       │
+│                                                             │
+└─────────────────────────────────────────────────────────────┘`,
+
+        groq: `
+┌─────────────────────────────────────────────────────────────┐
+│  OPTION 3: Groq (Cloud, Free Tier) - FAST!                  │
+├─────────────────────────────────────────────────────────────┤
+│                                                             │
+│  # Step 1: Get FREE API key from https://console.groq.com  │
+│                                                             │
+│  # Step 2: Set environment variable                         │
+│  export GROQ_API_KEY=gsk-your-key-here                      │
+│                                                             │
+│  # Step 3: Run with Groq provider                           │
+│  prooffix heal . --ai-provider=groq                         │
+│                                                             │
+│  💡 Groq offers free tier with very fast inference!         │
+│                                                             │
+└─────────────────────────────────────────────────────────────┘`,
+
+        anthropic: `
+┌─────────────────────────────────────────────────────────────┐
+│  OPTION 4: Anthropic Claude (Cloud, Paid)                   │
+├─────────────────────────────────────────────────────────────┤
+│                                                             │
+│  # Step 1: Get API key from https://console.anthropic.com  │
+│                                                             │
+│  # Step 2: Set environment variable                         │
+│  export ANTHROPIC_API_KEY=sk-ant-your-key-here              │
+│                                                             │
+│  # Step 3: Run with Anthropic provider                      │
+│  prooffix heal . --ai-provider=anthropic                    │
+│                                                             │
+└─────────────────────────────────────────────────────────────┘`
+    };
+
+    return instructions[provider] || instructions.ollama;
+}
+
+/**
+ * Get all setup options for display
+ */
+export function getAllSetupInstructions(): string {
+    return `
+To use the heal command, you need an AI provider:
+
+${getSetupInstructions('ollama')}
+
+${getSetupInstructions('groq')}
+
+${getSetupInstructions('openai')}
+
+${getSetupInstructions('anthropic')}
+
+💡 Tip: Ollama (local) or Groq (cloud) are recommended for free usage!
+`;
+}

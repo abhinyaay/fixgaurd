@@ -20,7 +20,9 @@ import {
     AIProvider,
     AIProviderConfig,
     createAIProvider,
-    TestFailure
+    TestFailure,
+    getSetupInstructions,
+    getAllSetupInstructions
 } from '../ai/ai-provider';
 import {
     runTests,
@@ -83,8 +85,14 @@ export async function runHealLoop(
 
         const available = await ai.isAvailable();
         if (!available) {
-            spinner.fail('AI provider not available');
-            throw new Error(`AI provider '${options.aiProvider.provider}' is not available. Check configuration.`);
+            spinner.fail(`AI provider '${options.aiProvider.provider}' is not available`);
+
+            // Show setup instructions
+            console.log(chalk.yellow('\n⚠ AI provider is not configured or not running.'));
+            console.log(getAllSetupInstructions());
+
+            result.error = `AI provider '${options.aiProvider.provider}' is not available`;
+            return result;
         }
         spinner.succeed(`AI provider ready: ${options.aiProvider.provider}`);
 
