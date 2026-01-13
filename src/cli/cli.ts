@@ -14,6 +14,7 @@ import { Command } from 'commander';
 import chalk from 'chalk';
 import { ExecutionMode, parseMode } from './modes';
 import { runScan } from '../core/scanner';
+import { runHealLoop } from '../core/heal';
 import { generateReport } from '../reporting/reporter';
 import { rollback } from '../snapshots/rollback';
 import { logger } from '../logging/logger';
@@ -114,6 +115,35 @@ program
             }
         } catch (error) {
             logger.error('Rollback failed', { error });
+            console.error(chalk.red('Error:'), error instanceof Error ? error.message : error);
+            process.exit(1);
+        }
+    });
+
+// Heal command - AI-powered test-fix loop
+program
+    .command('heal <path>')
+    .description('AI-powered test generation and fix loop')
+    .option('--max-iterations <n>', 'Maximum fix attempts', '5')
+    .option('--ai-provider <provider>', 'AI provider: ollama, openai, anthropic, groq', 'ollama')
+    .option('--model <model>', 'AI model name', 'codellama')
+    .option('--dry-run', 'Show what would be fixed without applying')
+    .action(async (targetPath: string, options) => {
+        try {
+            const result = await runHealLoop(targetPath, {
+                maxIterations: parseInt(options.maxIterations, 10) || 5,
+                aiProvider: {
+                    provider: options.aiProvider as 'ollama' | 'openai' | 'anthropic' | 'groq',
+                    model: options.model,
+                    apiKey: process.env[`${options.aiProvider.toUpperCase()}_API_KEY`]
+                },
+                dryRun: options.dryRun || false,
+                generateTests: false
+            });
+
+            process.exit(result.success ? 0 : 1);
+        } catch (error) {
+            logger.error('Heal failed', { error });
             console.error(chalk.red('Error:'), error instanceof Error ? error.message : error);
             process.exit(1);
         }
