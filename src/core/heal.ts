@@ -67,7 +67,7 @@ export async function runHealLoop(
         finalTestResult: null
     };
 
-    console.log(chalk.blue.bold('\n🔮 ProofFix Heal'));
+    console.log(chalk.blue.bold('\n🔮 FixGuard Heal'));
     console.log(chalk.gray(`   Mode: AI-powered test-fix loop`));
     console.log(chalk.gray(`   Path: ${targetPath}`));
     console.log(chalk.gray(`   Max Iterations: ${options.maxIterations}`));
@@ -190,7 +190,7 @@ export async function runHealLoop(
     );
 
     // Feedback link
-    console.log(chalk.cyan('\n💬 Feedback: https://prooffix.dev/feedback\n'));
+    console.log(chalk.cyan('\n💬 Feedback: https://fixguard.dev/feedback\n'));
 
     return result;
 }

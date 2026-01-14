@@ -74,7 +74,7 @@ export function detectTestFramework(targetPath: string): TestFramework {
 export function getTestCommand(framework: TestFramework): { command: string; args: string[] } {
     switch (framework) {
         case 'jest':
-            return { command: 'npx', args: ['jest', '--json', '--outputFile=.prooffix/test-results.json'] };
+            return { command: 'npx', args: ['jest', '--json', '--outputFile=.fixguard/test-results.json'] };
         case 'vitest':
             return { command: 'npx', args: ['vitest', 'run', '--reporter=json'] };
         case 'mocha':

@@ -1,10 +1,10 @@
 {
-  "name": "prooffix",
+  "name": "fixguard",
   "version": "0.1.0",
   "description": "A verifiable, local-first system for safe code evolution",
   "main": "dist/cli/cli.js",
   "bin": {
-    "prooffix": "./dist/cli/cli.js"
+    "fixguard": "./dist/cli/cli.js"
   },
   "scripts": {
     "build": "tsc",

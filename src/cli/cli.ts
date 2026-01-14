@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * ProofFix CLI - Verifiable, local-first code evolution
+ * FixGuard CLI - Verifiable, local-first code evolution
  * 
  * Commands:
  *   scan .              Analyze codebase (default: observe mode)
@@ -22,7 +22,7 @@ import { logger } from '../logging/logger';
 const program = new Command();
 
 program
-    .name('prooffix')
+    .name('fixguard')
     .description('A verifiable, local-first system for safe code evolution')
     .version('0.1.0');
 
@@ -49,7 +49,7 @@ program
                 mode = parseMode(options.mode);
             }
 
-            console.log(chalk.blue.bold('\n🔍 ProofFix'));
+            console.log(chalk.blue.bold('\n🔍 FixGuard'));
             console.log(chalk.gray(`   Mode: ${mode}`));
             console.log(chalk.gray(`   Path: ${path}\n`));
 
@@ -73,7 +73,7 @@ program
     .option('--run-id <id>', 'Generate report for specific run')
     .action(async (path: string, options) => {
         try {
-            console.log(chalk.blue.bold('\n📊 ProofFix Report Generator\n'));
+            console.log(chalk.blue.bold('\n📊 FixGuard Report Generator\n'));
 
             await generateReport(path, {
                 format: options.format,
@@ -96,7 +96,7 @@ program
     .option('--dry-run', 'Show what would be rolled back without applying')
     .action(async (runId: string, options) => {
         try {
-            console.log(chalk.blue.bold('\n⏪ ProofFix Rollback\n'));
+            console.log(chalk.blue.bold('\n⏪ FixGuard Rollback\n'));
             console.log(chalk.gray(`   Run ID: ${runId}`));
 
             if (options.dryRun) {

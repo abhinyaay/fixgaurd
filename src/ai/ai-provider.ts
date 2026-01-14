@@ -1,5 +1,5 @@
 /**
- * AI Provider Interface - Abstract AI integration for ProofFix
+ * AI Provider Interface - Abstract AI integration for FixGuard
  * 
  * Supports multiple AI providers:
  * - Ollama (local, free, default)
@@ -417,7 +417,7 @@ export function getSetupInstructions(provider: string): string {
 │  ollama pull codellama                                      │
 │                                                             │
 │  # Step 4: Retry the command                                │
-│  prooffix heal .                                            │
+│  fixguard heal .                                            │
 │                                                             │
 └─────────────────────────────────────────────────────────────┘`,
 
@@ -432,7 +432,7 @@ export function getSetupInstructions(provider: string): string {
 │  export OPENAI_API_KEY=sk-your-key-here                     │
 │                                                             │
 │  # Step 3: Run with OpenAI provider                         │
-│  prooffix heal . --ai-provider=openai                       │
+│  fixguard heal . --ai-provider=openai                       │
 │                                                             │
 └─────────────────────────────────────────────────────────────┘`,
 
@@ -447,7 +447,7 @@ export function getSetupInstructions(provider: string): string {
 │  export GROQ_API_KEY=gsk-your-key-here                      │
 │                                                             │
 │  # Step 3: Run with Groq provider                           │
-│  prooffix heal . --ai-provider=groq                         │
+│  fixguard heal . --ai-provider=groq                         │
 │                                                             │
 │  💡 Groq offers free tier with very fast inference!         │
 │                                                             │
@@ -464,7 +464,7 @@ export function getSetupInstructions(provider: string): string {
 │  export ANTHROPIC_API_KEY=sk-ant-your-key-here              │
 │                                                             │
 │  # Step 3: Run with Anthropic provider                      │
-│  prooffix heal . --ai-provider=anthropic                    │
+│  fixguard heal . --ai-provider=anthropic                    │
 │                                                             │
 └─────────────────────────────────────────────────────────────┘`
     };

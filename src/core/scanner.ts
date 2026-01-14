@@ -1,5 +1,5 @@
 /**
- * Core Scanner - Main orchestration for ProofFix workflow
+ * Core Scanner - Main orchestration for FixGuard workflow
  * 
  * Follows strict order:
  * 1. Detect environment
@@ -208,14 +208,14 @@ export async function runScan(
         console.log(chalk.gray(`   Patches Proposed: ${result.patchesProposed.length}`));
 
         // Feedback link
-        console.log(chalk.cyan('\n💬 Feedback: https://prooffix.dev/feedback'));
-        console.log(chalk.gray(`   Or email: feedback@prooffix.dev\n`));
+        console.log(chalk.cyan('\n💬 Feedback: https://fixguard.dev/feedback'));
+        console.log(chalk.gray(`   Or email: feedback@fixguard.dev\n`));
 
         // Log the feedback link
         logger.info('Scan completed', {
             runId,
             findings: result.findings.length,
-            feedbackUrl: 'https://prooffix.dev/feedback'
+            feedbackUrl: 'https://fixguard.dev/feedback'
         });
 
     } catch (error) {

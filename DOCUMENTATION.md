@@ -1,8 +1,8 @@
-# ProofFix Documentation
+# FixGuard Documentation
 
 > **Safe Code Evolution. Zero Guesswork.**
 
-ProofFix is a verifiable, local-first CLI tool for safe code evolution. It analyzes, fixes, and hardens your codebase with complete rollback safety.
+FixGuard is a verifiable, local-first CLI tool for safe code evolution. It analyzes, fixes, and hardens your codebase with complete rollback safety.
 
 ---
 
@@ -60,15 +60,15 @@ ProofFix is a verifiable, local-first CLI tool for safe code evolution. It analy
 ### From npm (Recommended)
 
 ```bash
-npm install -g prooffix
+npm install -g fixguard
 ```
 
 ### From Source
 
 ```bash
 # Clone the repository
-git clone https://github.com/your-org/prooffix.git
-cd prooffix
+git clone https://github.com/your-org/fixguard.git
+cd fixguard
 
 # Install dependencies
 npm install
@@ -80,18 +80,18 @@ npm run build
 npm link
 
 # Verify installation
-prooffix --version
+fixguard --version
 ```
 
 ### Verify Installation
 
 ```bash
-prooffix --help
+fixguard --help
 ```
 
 Expected output:
 ```
-Usage: prooffix [options] [command]
+Usage: fixguard [options] [command]
 
 A verifiable, local-first system for safe code evolution
 
@@ -107,22 +107,22 @@ Commands:
 
 ## Commands
 
-### `prooffix scan`
+### `fixguard scan`
 
 Analyze code for issues with optional auto-fixing.
 
 ```bash
 # Read-only analysis (default)
-prooffix scan .
+fixguard scan .
 
 # Auto-fix low-risk issues
-prooffix scan . --auto-fix
+fixguard scan . --auto-fix
 
 # Guided refactor (propose all changes)
-prooffix scan . --mode=guided-refactor
+fixguard scan . --mode=guided-refactor
 
 # CI mode (strict, exits 1 on errors)
-prooffix scan . --ci
+fixguard scan . --ci
 ```
 
 **Options:**
@@ -147,25 +147,25 @@ prooffix scan . --ci
 
 ---
 
-### `prooffix heal`
+### `fixguard heal`
 
 AI-powered test generation and fix loop.
 
 ```bash
 # Use Ollama (local, free - default)
-prooffix heal .
+fixguard heal .
 
 # Use OpenAI
-prooffix heal . --ai-provider=openai
+fixguard heal . --ai-provider=openai
 
 # Use Groq (free cloud)
-prooffix heal . --ai-provider=groq
+fixguard heal . --ai-provider=groq
 
 # Limit iterations
-prooffix heal . --max-iterations=3
+fixguard heal . --max-iterations=3
 
 # Dry run (preview only)
-prooffix heal . --dry-run
+fixguard heal . --dry-run
 ```
 
 **Options:**
@@ -191,22 +191,22 @@ prooffix heal . --dry-run
 
 ---
 
-### `prooffix report`
+### `fixguard report`
 
 Generate analysis reports.
 
 ```bash
 # Markdown report (default)
-prooffix report .
+fixguard report .
 
 # JSON report
-prooffix report . --format=json
+fixguard report . --format=json
 
 # SARIF report (for GitHub/GitLab)
-prooffix report . --format=sarif
+fixguard report . --format=sarif
 
 # Custom output path
-prooffix report . --output=./reports/scan.md
+fixguard report . --output=./reports/scan.md
 ```
 
 **Options:**
@@ -219,16 +219,16 @@ prooffix report . --output=./reports/scan.md
 
 ---
 
-### `prooffix rollback`
+### `fixguard rollback`
 
 Revert changes from a specific run.
 
 ```bash
 # Rollback by run ID
-prooffix rollback abc123
+fixguard rollback abc123
 
 # Preview what would be restored
-prooffix rollback abc123 --dry-run
+fixguard rollback abc123 --dry-run
 ```
 
 Run IDs are shown after each scan/heal operation.
@@ -293,8 +293,8 @@ ollama serve
 # Step 3: Pull a model (one-time, ~4GB download)
 ollama pull codellama
 
-# Step 4: Use ProofFix
-prooffix heal .
+# Step 4: Use FixGuard
+fixguard heal .
 ```
 
 **Pros:** Free, private, no API key needed  
@@ -310,8 +310,8 @@ prooffix heal .
 # Step 2: Set environment variable
 export GROQ_API_KEY=gsk-your-key-here
 
-# Step 3: Use ProofFix with Groq
-prooffix heal . --ai-provider=groq
+# Step 3: Use FixGuard with Groq
+fixguard heal . --ai-provider=groq
 ```
 
 **Pros:** Free tier, very fast inference  
@@ -327,8 +327,8 @@ prooffix heal . --ai-provider=groq
 # Step 2: Set environment variable
 export OPENAI_API_KEY=sk-your-key-here
 
-# Step 3: Use ProofFix with OpenAI
-prooffix heal . --ai-provider=openai --model=gpt-4
+# Step 3: Use FixGuard with OpenAI
+fixguard heal . --ai-provider=openai --model=gpt-4
 ```
 
 **Pros:** High quality, GPT-4  
@@ -344,8 +344,8 @@ prooffix heal . --ai-provider=openai --model=gpt-4
 # Step 2: Set environment variable
 export ANTHROPIC_API_KEY=sk-ant-your-key-here
 
-# Step 3: Use ProofFix with Anthropic
-prooffix heal . --ai-provider=anthropic
+# Step 3: Use FixGuard with Anthropic
+fixguard heal . --ai-provider=anthropic
 ```
 
 ---
@@ -359,15 +359,15 @@ prooffix heal . --ai-provider=anthropic
 | `OPENAI_API_KEY` | OpenAI API key |
 | `ANTHROPIC_API_KEY` | Anthropic API key |
 | `GROQ_API_KEY` | Groq API key |
-| `PROOFFIX_DEBUG` | Enable debug logging |
+| `FIXGUARD_DEBUG` | Enable debug logging |
 
 ### Project Structure
 
-After running ProofFix, your project will have:
+After running FixGuard, your project will have:
 
 ```
 your-project/
-├── .prooffix/
+├── .fixguard/
 │   ├── logs/           # Run logs (JSON)
 │   ├── snapshots/      # Git snapshots
 │   └── reports/        # Generated reports
@@ -380,33 +380,33 @@ your-project/
 ### GitHub Actions
 
 ```yaml
-name: ProofFix Scan
+name: FixGuard Scan
 
 on: [push, pull_request]
 
 jobs:
-  prooffix:
+  fixguard:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
-      - run: npm install -g prooffix
-      - run: prooffix scan . --ci
+      - run: npm install -g fixguard
+      - run: fixguard scan . --ci
 ```
 
 ### GitLab CI
 
 ```yaml
-prooffix:
+fixguard:
   image: node:20
   script:
-    - npm install -g prooffix
-    - prooffix scan . --ci
+    - npm install -g fixguard
+    - fixguard scan . --ci
   artifacts:
     reports:
-      sast: .prooffix/reports/sarif.json
+      sast: .fixguard/reports/sarif.json
 ```
 
 ### Exit Codes
@@ -460,10 +460,10 @@ npx eslint --init
 
 ## Links
 
-- **GitHub:** https://github.com/your-org/prooffix
-- **npm:** https://npmjs.com/package/prooffix
-- **Feedback:** https://prooffix.dev/feedback
-- **Issues:** https://github.com/your-org/prooffix/issues
+- **GitHub:** https://github.com/your-org/fixguard
+- **npm:** https://npmjs.com/package/fixguard
+- **Feedback:** https://fixguard.dev/feedback
+- **Issues:** https://github.com/your-org/fixguard/issues
 
 ---
 

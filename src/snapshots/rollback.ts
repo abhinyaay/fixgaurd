@@ -26,11 +26,11 @@ export async function rollback(runId: string, options: RollbackOptions = {}): Pr
     // Search for snapshot in multiple locations
     const searchPaths = [
         process.cwd(),
-        path.join(process.cwd(), '.prooffix', 'snapshots')
+        path.join(process.cwd(), '.fixguard', 'snapshots')
     ];
 
     // Also check log files to find the target path
-    const logPath = path.join(process.cwd(), '.prooffix', 'logs', `${runId}.json`);
+    const logPath = path.join(process.cwd(), '.fixguard', 'logs', `${runId}.json`);
     if (fs.existsSync(logPath)) {
         try {
             const logData = JSON.parse(fs.readFileSync(logPath, 'utf-8'));
@@ -51,7 +51,7 @@ export async function rollback(runId: string, options: RollbackOptions = {}): Pr
     for (const basePath of searchPaths) {
         const possibleDir = basePath.endsWith('snapshots')
             ? basePath
-            : path.join(basePath, '.prooffix', 'snapshots');
+            : path.join(basePath, '.fixguard', 'snapshots');
         const possiblePath = path.join(possibleDir, `${runId}.json`);
 
         if (fs.existsSync(possiblePath)) {
@@ -111,7 +111,7 @@ export async function listRollbackPoints(): Promise<Array<{
     patchCount: number;
 }>> {
     const cwd = process.cwd();
-    const snapshotDir = path.join(cwd, '.prooffix', 'snapshots');
+    const snapshotDir = path.join(cwd, '.fixguard', 'snapshots');
 
     if (!fs.existsSync(snapshotDir)) {
         return [];

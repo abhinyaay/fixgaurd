@@ -30,7 +30,7 @@ export interface PatchRecord {
     description: string;
 }
 
-const PROOFFIX_DIR = '.prooffix';
+const FIXGUARD_DIR = '.fixguard';
 const SNAPSHOTS_DIR = 'snapshots';
 
 /**
@@ -62,7 +62,7 @@ export async function createSnapshot(runId: string, targetPath: string): Promise
                 logger.debug('Snapshot created from clean git state', { commitHash: metadata.commitHash });
             } else {
                 // Dirty repo - create a stash
-                const stashMessage = `prooffix-snapshot-${runId}`;
+                const stashMessage = `fixguard-snapshot-${runId}`;
                 await git.stash(['push', '-m', stashMessage, '--include-untracked']);
                 metadata.stashRef = stashMessage;
                 logger.debug('Snapshot created via git stash', { stashRef: metadata.stashRef });
@@ -128,7 +128,7 @@ async function applyPatch(patch: Patch): Promise<void> {
     const originalLines = originalContent.split('\n');
 
     // Backup the original file before modification
-    const backupPath = `${filePath}.prooffix-backup`;
+    const backupPath = `${filePath}.fixguard-backup`;
     fs.writeFileSync(backupPath, originalContent);
 
     try {
@@ -262,7 +262,7 @@ export async function revertToSnapshot(runId: string): Promise<void> {
  * Create a file-based backup for non-git repos
  */
 async function createFileBackup(runId: string, targetPath: string): Promise<void> {
-    const backupDir = path.join(targetPath, PROOFFIX_DIR, SNAPSHOTS_DIR, runId);
+    const backupDir = path.join(targetPath, FIXGUARD_DIR, SNAPSHOTS_DIR, runId);
 
     if (!fs.existsSync(backupDir)) {
         fs.mkdirSync(backupDir, { recursive: true });
@@ -281,7 +281,7 @@ async function createFileBackup(runId: string, targetPath: string): Promise<void
  * Restore from file-based backup
  */
 async function restoreFileBackup(runId: string, targetPath: string): Promise<void> {
-    const backupDir = path.join(targetPath, PROOFFIX_DIR, SNAPSHOTS_DIR, runId);
+    const backupDir = path.join(targetPath, FIXGUARD_DIR, SNAPSHOTS_DIR, runId);
 
     if (!fs.existsSync(backupDir)) {
         throw new Error(`Backup not found: ${backupDir}`);
@@ -296,7 +296,7 @@ async function restoreFileBackup(runId: string, targetPath: string): Promise<voi
  * Save snapshot metadata
  */
 async function saveSnapshotMetadata(targetPath: string, metadata: SnapshotMetadata): Promise<void> {
-    const metadataDir = path.join(targetPath, PROOFFIX_DIR, SNAPSHOTS_DIR);
+    const metadataDir = path.join(targetPath, FIXGUARD_DIR, SNAPSHOTS_DIR);
     const metadataPath = path.join(metadataDir, `${metadata.runId}.json`);
 
     if (!fs.existsSync(metadataDir)) {
@@ -310,7 +310,7 @@ async function saveSnapshotMetadata(targetPath: string, metadata: SnapshotMetada
  * Load snapshot metadata
  */
 async function loadSnapshotMetadata(targetPath: string, runId: string): Promise<SnapshotMetadata | null> {
-    const metadataPath = path.join(targetPath, PROOFFIX_DIR, SNAPSHOTS_DIR, `${runId}.json`);
+    const metadataPath = path.join(targetPath, FIXGUARD_DIR, SNAPSHOTS_DIR, `${runId}.json`);
 
     if (!fs.existsSync(metadataPath)) {
         return null;

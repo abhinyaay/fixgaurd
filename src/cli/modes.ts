@@ -1,5 +1,5 @@
 /**
- * Execution Modes - Defines how ProofFix behaves during analysis
+ * Execution Modes - Defines how FixGuard behaves during analysis
  */
 
 export enum ExecutionMode {

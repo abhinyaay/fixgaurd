@@ -1,4 +1,4 @@
-# ProofFix
+# FixGuard
 
 A verifiable, local-first CLI system for safe code evolution.
 
@@ -14,8 +14,8 @@ A verifiable, local-first CLI system for safe code evolution.
 
 ```bash
 # Clone the repository
-git clone https://github.com/your-org/prooffix.git
-cd prooffix
+git clone https://github.com/your-org/fixguard.git
+cd fixguard
 
 # Install Node.js dependencies
 npm install
@@ -34,35 +34,35 @@ npm link
 
 ### Scan (Read-only Analysis)
 ```bash
-prooffix scan .
+fixguard scan .
 ```
 
 ### Scan with Auto-fix (Low-risk fixes only)
 ```bash
-prooffix scan . --auto-fix
+fixguard scan . --auto-fix
 ```
 
 ### Guided Refactor (Proposals require approval)
 ```bash
-prooffix scan . --mode=guided-refactor
+fixguard scan . --mode=guided-refactor
 ```
 
 ### CI Mode (Strict, non-interactive)
 ```bash
-prooffix scan . --ci
+fixguard scan . --ci
 ```
 
 ### Generate Reports
 ```bash
-prooffix report .
-prooffix report . --format=json
-prooffix report . --format=sarif
+fixguard report .
+fixguard report . --format=json
+fixguard report . --format=sarif
 ```
 
 ### Rollback Changes
 ```bash
-prooffix rollback <run-id>
-prooffix rollback <run-id> --dry-run
+fixguard rollback <run-id>
+fixguard rollback <run-id> --dry-run
 ```
 
 ## Execution Modes
@@ -105,7 +105,7 @@ prooffix rollback <run-id> --dry-run
 
 ## Security Hardening
 
-ProofFix checks and hardens:
+FixGuard checks and hardens:
 
 - **Rate limiting** on public endpoints
 - **Input validation** and sanitization

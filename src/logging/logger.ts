@@ -1,5 +1,5 @@
 /**
- * Logger - Immutable run logging for ProofFix
+ * Logger - Immutable run logging for FixGuard
  * 
  * Every action is logged with timestamps:
  * - Environment detection
@@ -24,14 +24,14 @@ export interface LogEntry {
     runId?: string;
 }
 
-class ProofFixLogger {
+class FixGuardLogger {
     private runId: string | null = null;
     private logDir: string;
     private logEntries: LogEntry[] = [];
     private consoleEnabled: boolean = true;
 
     constructor() {
-        this.logDir = path.join(process.cwd(), '.prooffix', 'logs');
+        this.logDir = path.join(process.cwd(), '.fixguard', 'logs');
     }
 
     /**
@@ -157,7 +157,7 @@ class ProofFixLogger {
 
         this.logEntries.push(entry);
 
-        if (this.consoleEnabled && process.env.PROOFFIX_DEBUG) {
+        if (this.consoleEnabled && process.env.FIXGUARD_DEBUG) {
             const levelColors: Record<LogLevel, string> = {
                 debug: '\x1b[90m',
                 info: '\x1b[36m',
@@ -178,4 +178,4 @@ class ProofFixLogger {
 }
 
 // Export singleton logger
-export const logger = new ProofFixLogger();
+export const logger = new FixGuardLogger();
