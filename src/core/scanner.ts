@@ -208,14 +208,14 @@ export async function runScan(
         console.log(chalk.gray(`   Patches Proposed: ${result.patchesProposed.length}`));
 
         // Feedback link
-        console.log(chalk.cyan('\n💬 Feedback: https://fixguard.dev/feedback'));
-        console.log(chalk.gray(`   Or email: feedback@fixguard.dev\n`));
+        console.log(chalk.cyan('\n💬 Feedback: https://fixgaurd.site/feedback'));
+        console.log(chalk.gray(`   Or email: feedback@fixgaurd.site\n`));
 
         // Log the feedback link
         logger.info('Scan completed', {
             runId,
             findings: result.findings.length,
-            feedbackUrl: 'https://fixguard.dev/feedback'
+            feedbackUrl: 'https://fixgaurd.site/feedback'
         });
 
     } catch (error) {
