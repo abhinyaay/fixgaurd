@@ -1,7 +1,7 @@
 {
   "name": "fixguard",
   "version": "0.1.0",
-  "description": "A verifiable, local-first system for safe code evolution",
+  "description": "AI-powered CLI for code analysis, security hardening, and auto-fixing with instant rollback",
   "main": "dist/cli/cli.js",
   "bin": {
     "fixguard": "./dist/cli/cli.js"
@@ -15,14 +15,34 @@
     "prepare": "npm run build"
   },
   "keywords": [
+    "cli",
     "code-analysis",
     "security",
     "linting",
-    "cli",
-    "refactoring"
+    "ai",
+    "static-analysis",
+    "code-quality",
+    "devtools",
+    "refactoring",
+    "typescript",
+    "javascript",
+    "python"
   ],
-  "author": "",
+  "author": "Abhinay Kumar",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/abhinyaay/fixgaurd.git"
+  },
+  "homepage": "https://fixgaurd.site",
+  "bugs": {
+    "url": "https://github.com/abhinyaay/fixgaurd/issues"
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
   "devDependencies": {
     "@types/node": "^20.0.0",
     "@types/jest": "^29.0.0",
