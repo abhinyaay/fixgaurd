@@ -1,6 +1,6 @@
 {
   "name": "fixguard",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "AI-powered CLI for code analysis, security hardening, and auto-fixing with instant rollback",
   "main": "dist/cli/cli.js",
   "bin": {
@@ -34,7 +34,7 @@
     "type": "git",
     "url": "git+https://github.com/abhinyaay/fixgaurd.git"
   },
-  "homepage": "https://fixgaurd.site",
+  "homepage": "https://fixgaurd.online",
   "bugs": {
     "url": "https://github.com/abhinyaay/fixgaurd/issues"
   },

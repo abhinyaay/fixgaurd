@@ -88,7 +88,7 @@ fixguard scan . --ci
    Patches Applied: 0
    Patches Proposed: 0
 
-💬 Feedback: https://fixgaurd.site/feedback
+💬 Feedback: https://fixgaurd.online/feedback
 ```
 
 ---
@@ -322,7 +322,7 @@ fixguard rollback --help
 
 ## Links
 
-- **Feedback:** https://fixgaurd.site/feedback
+- **Feedback:** https://fixgaurd.online/feedback
 - **Issues:** https://github.com/your-org/fixguard/issues
 - **Documentation:** [DOCUMENTATION.md](./DOCUMENTATION.md)
 - **Installation:** [INSTALLATION.md](./INSTALLATION.md)

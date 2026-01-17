@@ -190,7 +190,7 @@ export async function runHealLoop(
     );
 
     // Feedback link
-    console.log(chalk.cyan('\n💬 Feedback: https://fixgaurd.site/feedback\n'));
+    console.log(chalk.cyan('\n💬 Feedback: https://fixgaurd.online/feedback\n'));
 
     return result;
 }

@@ -462,7 +462,7 @@ npx eslint --init
 
 - **GitHub:** https://github.com/your-org/fixguard
 - **npm:** https://npmjs.com/package/fixguard
-- **Feedback:** https://fixgaurd.site/feedback
+- **Feedback:** https://fixgaurd.online/feedback
 - **Issues:** https://github.com/your-org/fixguard/issues
 
 ---
