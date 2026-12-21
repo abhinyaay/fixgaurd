@@ -298,8 +298,11 @@ def test_go_security_rules(tmp_path):
     ]
 
 
-def test_shell_rules(tmp_path):
+def test_shell_rules(tmp_path, monkeypatch):
+    from analyzers import analyzer
     from analyzers.analyzer import analyze
+    # Built-in fallback, whether or not ShellCheck is installed on this machine
+    monkeypatch.setattr(analyzer, "run_shellcheck", lambda *a, **k: ([], False))
     (tmp_path / "deploy.sh").write_text(
         "#!/bin/bash\n"
         'rm -rf "$DIR"\n'
@@ -361,3 +364,15 @@ def test_shell_errexit_respects_chosen_options(tmp_path):
     from analyzers.analyzer import run_shell_strict_mode_check
     (tmp_path / "a.sh").write_text("#!/bin/bash\nset -uo pipefail\nrun\ncode=$?\n")
     assert run_shell_strict_mode_check(str(tmp_path), []) == []
+
+
+def test_shell_checks_shellcheck_misses_still_run(tmp_path, monkeypatch):
+    """With ShellCheck available, its findings are used, plus the two checks it has no rule for."""
+    from analyzers import analyzer
+    sc = analyzer.Finding(rule="SC2006", severity="info", line=3, column=1, message="Use $(...)",
+                          file=str(tmp_path / "a.sh"), category="lint", tool="shellcheck")
+    monkeypatch.setattr(analyzer, "run_shellcheck", lambda *a, **k: ([sc], True))
+    (tmp_path / "a.sh").write_text('#!/bin/bash\nrm -rf "$DIR"\nx=`date`\n[ $x = 1 ]\n')
+    rules = sorted(f["rule"] for f in analyzer.analyze(str(tmp_path), "shell", "static"))
+    # sh-backticks and sh-unquoted-var-test are left to ShellCheck
+    assert rules == ["SC2006", "sh-no-errexit", "sh-rm-unguarded-var"]

@@ -122,7 +122,10 @@ def run_static_analysis(file: str, language: str, ignore: list) -> list[Finding]
         return run_go_vet(file, ignore)[0]
     if language == "shell":
         findings, ok = run_shellcheck(file, ignore)
-        return findings if ok else run_builtin_rules(file, SHELL_EXTENSIONS, SHELL_LINT_RULES, ignore) + \
+        # ShellCheck covers quoting and backticks, but not `rm -rf "$VAR"` (only "$VAR/")
+        # or scripts without `set -e`, so those built-in checks always run
+        rules = SHELL_LINT_RULES if not ok else [r for r in SHELL_LINT_RULES if r[0] in SHELL_RULES_NOT_IN_SHELLCHECK]
+        return findings + run_builtin_rules(file, SHELL_EXTENSIONS, rules, ignore) + \
             run_shell_strict_mode_check(file, ignore)
     return []
 
@@ -1007,6 +1010,8 @@ SHELL_LINT_RULES = [
     ("sh-backticks", r"`[^`]+`", "info",
      "Use $(...) instead of backticks", "lint", "", ""),
 ]
+
+SHELL_RULES_NOT_IN_SHELLCHECK = {"sh-rm-unguarded-var"}
 
 SHELL_SECURITY_RULES = [
     ("sh-curl-pipe-shell", r"\b(curl|wget)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da)?sh\b", "error",
