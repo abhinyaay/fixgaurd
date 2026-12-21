@@ -1,10 +1,11 @@
 /**
  * Test Runner - Execute tests and parse results
- * 
+ *
  * Supports:
- * - npm test (Jest, Mocha, Vitest)
+ * - Jest, Vitest, Mocha (JSON reporters)
  * - pytest
- * - go test
+ * - go test (-json)
+ * - any `npm test` script (generic parsing)
  */
 
 import { spawn } from 'child_process';
@@ -20,6 +21,8 @@ export interface TestResult {
     skipped: number;
     failures: TestFailure[];
     duration: number;
+    /** Raw output tail, useful when parsing fails */
+    output?: string;
 }
 
 export interface TestFailure {
@@ -31,95 +34,131 @@ export interface TestFailure {
     stackTrace?: string;
 }
 
-export type TestFramework = 'jest' | 'mocha' | 'vitest' | 'pytest' | 'gotest' | 'unknown';
+export type TestFramework = 'jest' | 'mocha' | 'vitest' | 'pytest' | 'gotest' | 'npm' | 'unknown';
+
+const JEST_RESULTS_FILE = path.join('.fixguard', 'test-results.json');
+const DEFAULT_TEST_TIMEOUT_MS = 15 * 60 * 1000;
+
+function readPackageJson(targetPath: string): Record<string, any> | null {
+    const packageJsonPath = path.join(targetPath, 'package.json');
+    if (!fs.existsSync(packageJsonPath)) return null;
+    try {
+        return JSON.parse(fs.readFileSync(packageJsonPath, 'utf-8'));
+    } catch {
+        return null;
+    }
+}
+
+/** True when package.json has a real (non-placeholder) test script. */
+export function hasNpmTestScript(targetPath: string): boolean {
+    const script: string | undefined = readPackageJson(targetPath)?.scripts?.test;
+    return !!script && !/no test specified/i.test(script);
+}
 
 /**
  * Detect the test framework in a project
  */
 export function detectTestFramework(targetPath: string): TestFramework {
-    const packageJsonPath = path.join(targetPath, 'package.json');
+    const pkg = readPackageJson(targetPath);
 
-    // Check Node.js projects
-    if (fs.existsSync(packageJsonPath)) {
-        try {
-            const pkg = JSON.parse(fs.readFileSync(packageJsonPath, 'utf-8'));
-            const deps = { ...pkg.dependencies, ...pkg.devDependencies };
-
-            if (deps['jest'] || deps['@jest/core']) return 'jest';
-            if (deps['vitest']) return 'vitest';
-            if (deps['mocha']) return 'mocha';
-        } catch {
-            // Ignore parse errors
-        }
+    if (pkg) {
+        const deps = { ...pkg.dependencies, ...pkg.devDependencies };
+        if (deps['jest'] || deps['@jest/core'] || deps['ts-jest']) return 'jest';
+        if (deps['vitest']) return 'vitest';
+        if (deps['mocha']) return 'mocha';
     }
 
-    // Check Python projects
+    // Python projects
     if (fs.existsSync(path.join(targetPath, 'pytest.ini')) ||
-        fs.existsSync(path.join(targetPath, 'pyproject.toml')) ||
-        fs.existsSync(path.join(targetPath, 'conftest.py'))) {
+        fs.existsSync(path.join(targetPath, 'conftest.py')) ||
+        fs.existsSync(path.join(targetPath, 'tests')) && hasPythonTests(path.join(targetPath, 'tests')) ||
+        pyprojectMentionsPytest(targetPath)) {
         return 'pytest';
     }
 
-    // Check Go projects
+    // Go projects
     if (fs.existsSync(path.join(targetPath, 'go.mod'))) {
         return 'gotest';
     }
 
+    if (pkg && hasNpmTestScript(targetPath)) return 'npm';
+
     return 'unknown';
+}
+
+function hasPythonTests(dir: string): boolean {
+    try {
+        return fs.readdirSync(dir).some(f => /^test_.*\.py$|_test\.py$/.test(f));
+    } catch {
+        return false;
+    }
+}
+
+function pyprojectMentionsPytest(targetPath: string): boolean {
+    const pyproject = path.join(targetPath, 'pyproject.toml');
+    return fs.existsSync(pyproject) && /pytest/.test(fs.readFileSync(pyproject, 'utf-8'));
 }
 
 /**
  * Get the test command for a framework
  */
-export function getTestCommand(framework: TestFramework): { command: string; args: string[] } {
+export function getTestCommand(framework: TestFramework, python = process.env.FIXGUARD_PYTHON || 'python3'): { command: string; args: string[] } {
     switch (framework) {
         case 'jest':
-            return { command: 'npx', args: ['jest', '--json', '--outputFile=.fixguard/test-results.json'] };
+            return { command: 'npx', args: ['--no-install', 'jest', '--json', `--outputFile=${JEST_RESULTS_FILE}`] };
         case 'vitest':
-            return { command: 'npx', args: ['vitest', 'run', '--reporter=json'] };
+            return { command: 'npx', args: ['--no-install', 'vitest', 'run', '--reporter=json'] };
         case 'mocha':
-            return { command: 'npx', args: ['mocha', '--reporter', 'json'] };
+            return { command: 'npx', args: ['--no-install', 'mocha', '--reporter', 'json'] };
         case 'pytest':
-            return { command: 'pytest', args: ['--tb=short', '-q'] };
+            return { command: python, args: ['-m', 'pytest', '--tb=short', '-q', '-rfE', '--color=no', '-p', 'no:cacheprovider'] };
         case 'gotest':
             return { command: 'go', args: ['test', '-json', './...'] };
         default:
-            return { command: 'npm', args: ['test'] };
+            return { command: 'npm', args: ['test', '--silent'] };
     }
 }
 
 /**
  * Run tests and return results
  */
-export async function runTests(targetPath: string, framework?: TestFramework): Promise<TestResult> {
+export async function runTests(targetPath: string, framework?: TestFramework, timeoutMs = DEFAULT_TEST_TIMEOUT_MS): Promise<TestResult> {
     const detectedFramework = framework || detectTestFramework(targetPath);
     const { command, args } = getTestCommand(detectedFramework);
 
     logger.debug('Running tests', { framework: detectedFramework, command, args });
+
+    if (detectedFramework === 'jest') {
+        fs.mkdirSync(path.join(targetPath, '.fixguard'), { recursive: true });
+        fs.rmSync(path.join(targetPath, JEST_RESULTS_FILE), { force: true });
+    }
 
     const startTime = Date.now();
 
     return new Promise((resolve) => {
         const proc = spawn(command, args, {
             cwd: targetPath,
-            shell: true
+            shell: process.platform === 'win32',
+            env: withoutColor({ ...process.env, CI: 'true', NO_COLOR: '1' })
         });
 
         let stdout = '';
         let stderr = '';
+        const timer = setTimeout(() => proc.kill(), timeoutMs);
 
-        proc.stdout?.on('data', (data) => {
-            stdout += data.toString();
-        });
-
-        proc.stderr?.on('data', (data) => {
-            stderr += data.toString();
-        });
+        proc.stdout?.on('data', (data) => { stdout += data.toString(); });
+        proc.stderr?.on('data', (data) => { stderr += data.toString(); });
 
         proc.on('close', (code) => {
-            const duration = Date.now() - startTime;
-            const result = parseTestOutput(stdout, stderr, code || 0, detectedFramework);
-            result.duration = duration;
+            clearTimeout(timer);
+            let jestJson: string | undefined;
+            if (detectedFramework === 'jest') {
+                const resultsPath = path.join(targetPath, JEST_RESULTS_FILE);
+                if (fs.existsSync(resultsPath)) jestJson = fs.readFileSync(resultsPath, 'utf-8');
+            }
+            const result = parseTestOutput(jestJson ?? stdout, stderr, code ?? 1, detectedFramework);
+            result.duration = Date.now() - startTime;
+            result.output = stripAnsi(stdout + stderr).slice(-4000);
 
             logger.debug('Test run complete', {
                 passed: result.passed,
@@ -131,6 +170,7 @@ export async function runTests(targetPath: string, framework?: TestFramework): P
         });
 
         proc.on('error', (error) => {
+            clearTimeout(timer);
             logger.error('Test execution failed', { error: error.message });
             resolve({
                 passed: false,
@@ -149,11 +189,21 @@ export async function runTests(targetPath: string, framework?: TestFramework): P
     });
 }
 
-/**
- * Parse test output based on framework
- */
-function parseTestOutput(stdout: string, stderr: string, exitCode: number, framework: TestFramework): TestResult {
-    const baseResult: TestResult = {
+function withoutColor(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+    // Several tools treat FORCE_COLOR as "on" whatever its value
+    delete env.FORCE_COLOR;
+    return env;
+}
+
+// eslint-disable-next-line no-control-regex
+const ANSI_RE = /\u001b\[[0-9;?]*[A-Za-z]/g;
+
+export function stripAnsi(text: string): string {
+    return text.replace(ANSI_RE, '');
+}
+
+function emptyResult(exitCode: number): TestResult {
+    return {
         passed: exitCode === 0,
         total: 0,
         passed_count: 0,
@@ -162,115 +212,199 @@ function parseTestOutput(stdout: string, stderr: string, exitCode: number, frame
         failures: [],
         duration: 0
     };
+}
 
+/**
+ * Parse test output based on framework
+ */
+export function parseTestOutput(rawStdout: string, rawStderr: string, exitCode: number, framework: TestFramework): TestResult {
+    const base = emptyResult(exitCode);
+    const stdout = stripAnsi(rawStdout);
+    const stderr = stripAnsi(rawStderr);
     try {
         switch (framework) {
             case 'jest':
-                return parseJestOutput(stdout, baseResult);
+            case 'vitest':
+                return parseJestOutput(stdout, stderr, exitCode, base);
+            case 'mocha':
+                return parseMochaOutput(stdout, stderr, exitCode, base);
             case 'pytest':
-                return parsePytestOutput(stdout, stderr, baseResult);
+                return parsePytestOutput(stdout, stderr, exitCode, base);
+            case 'gotest':
+                return parseGoTestOutput(stdout, stderr, exitCode, base);
             default:
-                return parseGenericOutput(stdout, stderr, exitCode, baseResult);
+                return parseGenericOutput(stdout, stderr, exitCode, base);
         }
     } catch {
-        // Fallback to basic parsing
-        return parseGenericOutput(stdout, stderr, exitCode, baseResult);
+        return parseGenericOutput(stdout, stderr, exitCode, emptyResult(exitCode));
+    }
+}
+
+/** Extract the outermost JSON object from text that may contain other output. */
+function extractJson(text: string): any | null {
+    const start = text.indexOf('{');
+    const end = text.lastIndexOf('}');
+    if (start === -1 || end <= start) return null;
+    try {
+        return JSON.parse(text.slice(start, end + 1));
+    } catch {
+        return null;
     }
 }
 
 /**
- * Parse Jest JSON output
+ * Parse Jest / Vitest JSON output (same schema)
  */
-function parseJestOutput(stdout: string, base: TestResult): TestResult {
-    try {
-        const jsonMatch = stdout.match(/\{[\s\S]*\}/);
-        if (!jsonMatch) return base;
-
-        const json = JSON.parse(jsonMatch[0]);
-
-        base.total = json.numTotalTests || 0;
-        base.passed_count = json.numPassedTests || 0;
-        base.failed = json.numFailedTests || 0;
-        base.skipped = json.numPendingTests || 0;
-        base.passed = json.success || (base.failed === 0);
-
-        // Extract failures
-        if (json.testResults) {
-            for (const result of json.testResults) {
-                for (const assertion of result.assertionResults || []) {
-                    if (assertion.status === 'failed') {
-                        base.failures.push({
-                            testName: assertion.fullName || assertion.title,
-                            file: result.name,
-                            error: assertion.failureMessages?.join('\n') || 'Test failed'
-                        });
-                    }
-                }
-            }
-        }
-    } catch {
-        // Parsing failed, return base
+export function parseJestOutput(stdout: string, stderr: string, exitCode: number, base: TestResult): TestResult {
+    const json = extractJson(stdout);
+    if (!json || typeof json.numTotalTests !== 'number') {
+        return parseGenericOutput(stdout, stderr, exitCode, base);
     }
 
+    base.total = json.numTotalTests || 0;
+    base.passed_count = json.numPassedTests || 0;
+    base.failed = json.numFailedTests || 0;
+    base.skipped = (json.numPendingTests || 0) + (json.numTodoTests || 0);
+    // A suite that fails to compile has no failed *tests* but success=false
+    base.passed = json.success === true && base.failed === 0 && exitCode === 0;
+
+    for (const suite of json.testResults || []) {
+        let suiteHasFailure = false;
+        for (const assertion of suite.assertionResults || []) {
+            if (assertion.status === 'failed') {
+                suiteHasFailure = true;
+                base.failures.push({
+                    testName: assertion.fullName || assertion.title,
+                    file: suite.name,
+                    error: (assertion.failureMessages || []).join('\n') || 'Test failed'
+                });
+            }
+        }
+        if (!suiteHasFailure && suite.status === 'failed' && suite.message) {
+            base.failures.push({ testName: `Test suite failed to run`, file: suite.name, error: suite.message });
+        }
+    }
     return base;
 }
 
 /**
- * Parse pytest output
+ * Parse Mocha JSON reporter output
  */
-function parsePytestOutput(stdout: string, stderr: string, base: TestResult): TestResult {
-    const combined = stdout + stderr;
-
-    // Parse summary line: "5 passed, 2 failed, 1 skipped"
-    const summaryMatch = combined.match(/(\d+)\s+passed(?:,\s*(\d+)\s+failed)?(?:,\s*(\d+)\s+skipped)?/);
-    if (summaryMatch) {
-        base.passed_count = parseInt(summaryMatch[1], 10) || 0;
-        base.failed = parseInt(summaryMatch[2], 10) || 0;
-        base.skipped = parseInt(summaryMatch[3], 10) || 0;
-        base.total = base.passed_count + base.failed + base.skipped;
-        base.passed = base.failed === 0;
+export function parseMochaOutput(stdout: string, stderr: string, exitCode: number, base: TestResult): TestResult {
+    const json = extractJson(stdout);
+    if (!json || !json.stats) {
+        return parseGenericOutput(stdout, stderr, exitCode, base);
     }
+    base.total = json.stats.tests || 0;
+    base.passed_count = json.stats.passes || 0;
+    base.failed = json.stats.failures || 0;
+    base.skipped = json.stats.pending || 0;
+    base.passed = base.failed === 0 && exitCode === 0;
+    for (const failure of json.failures || []) {
+        base.failures.push({
+            testName: failure.fullTitle || failure.title,
+            file: failure.file || '',
+            error: failure.err?.message || 'Test failed',
+            expected: failure.err?.expected,
+            actual: failure.err?.actual,
+            stackTrace: failure.err?.stack
+        });
+    }
+    return base;
+}
 
-    // Extract failure messages
-    const failureBlocks = combined.split(/FAILED\s+/);
-    for (let i = 1; i < failureBlocks.length; i++) {
-        const block = failureBlocks[i];
-        const testNameMatch = block.match(/^([^\s]+)/);
-        if (testNameMatch) {
+/**
+ * Parse pytest output. pytest prints counts in varying order, e.g.
+ * "1 failed, 2 passed, 1 skipped in 0.12s", so each count is read on its own.
+ */
+export function parsePytestOutput(stdout: string, stderr: string, exitCode: number, base: TestResult): TestResult {
+    const combined = stdout + '\n' + stderr;
+    const lines = combined.split('\n');
+    const summary = [...lines].reverse().find(l => /\d+\s+(passed|failed|error|errors|skipped)\b/.test(l)) || '';
+
+    const count = (word: string) => {
+        const match = summary.match(new RegExp(`(\\d+)\\s+${word}\\b`));
+        return match ? parseInt(match[1], 10) : 0;
+    };
+
+    const errors = count('errors?');
+    base.passed_count = count('passed');
+    base.failed = count('failed') + errors;
+    base.skipped = count('skipped') + count('xfailed');
+    base.total = base.passed_count + base.failed + base.skipped;
+    // exit code 5 = no tests collected
+    base.passed = (exitCode === 0 || exitCode === 5) && base.failed === 0;
+
+    // "FAILED tests/test_x.py::test_name - AssertionError: ..."
+    for (const line of lines) {
+        const match = line.match(/^(?:FAILED|ERROR)\s+(\S+?)(?:\s+-\s+(.*))?$/);
+        if (match) {
             base.failures.push({
-                testName: testNameMatch[1],
-                file: testNameMatch[1].split('::')[0],
-                error: block.substring(0, 500)
+                testName: match[1],
+                file: match[1].split('::')[0],
+                error: match[2] || 'Test failed'
             });
         }
     }
 
+    if (!base.passed && base.failures.length === 0 && exitCode !== 0 && exitCode !== 5) {
+        base.failures.push({ testName: 'pytest', file: '', error: combined.trim().slice(-1000) });
+    }
+    return base;
+}
+
+/**
+ * Parse `go test -json` output
+ */
+export function parseGoTestOutput(stdout: string, stderr: string, exitCode: number, base: TestResult): TestResult {
+    const outputs = new Map<string, string>();
+    for (const line of stdout.split('\n')) {
+        if (!line.trim().startsWith('{')) continue;
+        let event: any;
+        try {
+            event = JSON.parse(line);
+        } catch {
+            continue;
+        }
+        if (!event.Test) continue;
+        const key = `${event.Package}/${event.Test}`;
+        if (event.Action === 'output') outputs.set(key, (outputs.get(key) || '') + event.Output);
+        if (event.Action === 'pass') base.passed_count++;
+        if (event.Action === 'skip') base.skipped++;
+        if (event.Action === 'fail') {
+            base.failed++;
+            base.failures.push({ testName: event.Test, file: event.Package, error: outputs.get(key) || 'Test failed' });
+        }
+    }
+    base.total = base.passed_count + base.failed + base.skipped;
+    base.passed = exitCode === 0 && base.failed === 0;
+    if (!base.passed && base.failures.length === 0) {
+        base.failures.push({ testName: 'go test', file: '', error: (stderr || stdout).slice(-1000) });
+    }
     return base;
 }
 
 /**
  * Generic output parser (fallback)
  */
-function parseGenericOutput(stdout: string, stderr: string, exitCode: number, base: TestResult): TestResult {
+export function parseGenericOutput(stdout: string, stderr: string, exitCode: number, base: TestResult): TestResult {
     const combined = stdout + stderr;
 
     base.passed = exitCode === 0;
 
-    // Try to extract numbers from common patterns
     const passMatch = combined.match(/(\d+)\s+(?:tests?\s+)?pass(?:ed|ing)?/i);
-    const failMatch = combined.match(/(\d+)\s+(?:tests?\s+)?fail(?:ed|ing)?/i);
+    const failMatch = combined.match(/(\d+)\s+(?:tests?\s+)?fail(?:ed|ing|ures?)?/i);
 
     if (passMatch) base.passed_count = parseInt(passMatch[1], 10);
     if (failMatch) base.failed = parseInt(failMatch[1], 10);
 
     base.total = base.passed_count + base.failed;
 
-    // If there's a non-zero exit code and we found no failures, add a generic one
     if (exitCode !== 0 && base.failures.length === 0) {
         base.failures.push({
             testName: 'Unknown',
             file: '',
-            error: combined.substring(0, 1000)
+            error: combined.slice(-1000)
         });
     }
 
@@ -287,36 +421,20 @@ export async function writeTestFile(
     targetFile: string
 ): Promise<string> {
     const testDir = path.join(targetPath, '__tests__');
-    const fileName = path.basename(targetFile).replace(/\.(ts|js|py)$/, '');
+    const ext = path.extname(targetFile) || '.js';
+    const fileName = path.basename(targetFile).replace(/\.(ts|tsx|js|jsx|mjs|cjs|py)$/, '');
 
-    let testFileName: string;
     let testPath: string;
 
     switch (framework) {
-        case 'jest':
-        case 'vitest':
-        case 'mocha':
-            if (!fs.existsSync(testDir)) {
-                fs.mkdirSync(testDir, { recursive: true });
-            }
-            testFileName = `${fileName}.test.ts`;
-            testPath = path.join(testDir, testFileName);
-            break;
         case 'pytest':
-            testFileName = `test_${fileName}.py`;
-            testPath = path.join(targetPath, 'tests', testFileName);
-            if (!fs.existsSync(path.dirname(testPath))) {
-                fs.mkdirSync(path.dirname(testPath), { recursive: true });
-            }
+            testPath = path.join(targetPath, 'tests', `test_${fileName}.py`);
             break;
         default:
-            testFileName = `${fileName}.test.js`;
-            testPath = path.join(testDir, testFileName);
-            if (!fs.existsSync(testDir)) {
-                fs.mkdirSync(testDir, { recursive: true });
-            }
+            testPath = path.join(testDir, `${fileName}.test${ext === '.py' ? '.js' : ext}`);
     }
 
+    fs.mkdirSync(path.dirname(testPath), { recursive: true });
     fs.writeFileSync(testPath, testCode);
     logger.info('Test file written', { path: testPath });
 

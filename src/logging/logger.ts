@@ -12,7 +12,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { v4 as uuidv4 } from 'uuid';
+import { randomUUID } from 'crypto';
 
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error';
 
@@ -35,17 +35,17 @@ class FixGuardLogger {
     }
 
     /**
-     * Start a new run - creates a new run ID and log file
+     * Start a new run - creates a new run ID and log file.
+     * Logs are written to `<baseDir>/.fixguard/logs` (defaults to the cwd).
      */
-    startRun(): string {
-        const newRunId = uuidv4();
+    startRun(baseDir?: string): string {
+        if (baseDir) {
+            this.logDir = path.join(baseDir, '.fixguard', 'logs');
+        }
+        const newRunId = randomUUID();
         this.runId = newRunId;
         this.logEntries = [];
 
-        // Ensure log directory exists
-        if (!fs.existsSync(this.logDir)) {
-            fs.mkdirSync(this.logDir, { recursive: true });
-        }
 
         this.info('Run started', { runId: newRunId });
         return newRunId;
@@ -60,6 +60,13 @@ class FixGuardLogger {
             this.flushToFile();
             this.runId = null;
         }
+    }
+
+    /**
+     * Directory where run logs are written
+     */
+    getLogDir(): string {
+        return this.logDir;
     }
 
     /**
@@ -171,8 +178,13 @@ class FixGuardLogger {
 
     private flushToFile(): void {
         if (this.runId && this.logEntries.length > 0) {
-            const logPath = path.join(this.logDir, `${this.runId}.json`);
-            fs.writeFileSync(logPath, JSON.stringify(this.logEntries, null, 2));
+            try {
+                fs.mkdirSync(this.logDir, { recursive: true });
+                const logPath = path.join(this.logDir, `${this.runId}.json`);
+                fs.writeFileSync(logPath, JSON.stringify(this.logEntries, null, 2));
+            } catch {
+                // Logging must never break a run (e.g. read-only directory)
+            }
         }
     }
 }

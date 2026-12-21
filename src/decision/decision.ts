@@ -14,9 +14,12 @@
  * - Report clearly
  */
 
+import * as path from 'path';
 import { ExecutionMode, getCapabilities } from '../cli/modes';
-import { Finding, Patch, getPythonBridge } from '../bridge/bridge';
+import { Finding, Patch } from '../bridge/bridge';
 import { logger } from '../logging/logger';
+import { TestResult, detectTestFramework, runTests } from '../testing/test-runner';
+import { severityRank } from '../core/severity';
 
 export interface Decision {
     approved: boolean;
@@ -30,10 +33,40 @@ export interface CheckResult {
     details?: string;
 }
 
+export interface VerificationContext {
+    /** Re-runs analysis on the current state of the code */
+    analyze: () => Promise<Finding[]>;
+    /** Findings before any fix was applied */
+    baseline: Finding[];
+    /** Whether to run the project's test suite */
+    runTests: boolean;
+    /** Test results before any fix was applied */
+    baselineTests?: TestResult;
+}
+
+/**
+ * Error/critical findings present after fixing that were not present before.
+ * Compared by file + rule counts, since fixes shift line numbers.
+ */
+export function findNewIssues(before: Finding[], after: Finding[]): Finding[] {
+    const key = (f: Finding) => `${f.file}|${f.rule}`;
+    const serious = (f: Finding) => severityRank(f.severity) >= severityRank('error');
+    const remaining = new Map<string, number>();
+    for (const f of before.filter(serious)) remaining.set(key(f), (remaining.get(key(f)) || 0) + 1);
+    const introduced: Finding[] = [];
+    for (const f of after.filter(serious)) {
+        const left = remaining.get(key(f)) || 0;
+        if (left > 0) remaining.set(key(f), left - 1);
+        else introduced.push(f);
+    }
+    return introduced;
+}
+
 export interface VerificationResult {
     passed: boolean;
     testsRun: number;
     testsPassed: number;
+    testsSkippedReason?: string;
     staticAnalysisPassed: boolean;
     securityPassed: boolean;
     checks: CheckResult[];
@@ -95,100 +128,94 @@ export class DecisionEngine {
     }
 
     /**
-     * Verify all changes after application
+     * Verify the codebase after fixes were applied.
+     *
+     * Passes only when the fixes introduced no new error/critical findings
+     * (compared with the pre-fix baseline) and the test suite is not worse
+     * than before. Nothing is simulated: if no test suite exists, that is
+     * reported as skipped rather than "passed".
      */
-    async verifyAll(targetPath: string): Promise<VerificationResult> {
+    async verifyAll(targetPath: string, context: VerificationContext): Promise<VerificationResult> {
         const checks: CheckResult[] = [];
-        const bridge = getPythonBridge();
 
-        // Run static analysis
+        // Static analysis + security: compare against the baseline
         let staticAnalysisPassed = true;
+        let securityPassed = true;
         try {
-            const analysisResult = await bridge.call<Finding[]>('analyzers.analyzer', 'analyze', {
-                file: targetPath,
-                language: 'typescript', // TODO: Detect from env
-                analyzerType: 'static'
-            });
-
-            if (analysisResult.success && analysisResult.data) {
-                const errors = analysisResult.data.filter(f => f.severity === 'error' || f.severity === 'critical');
-                staticAnalysisPassed = errors.length === 0;
-            }
+            const after = await context.analyze();
+            const introduced = findNewIssues(context.baseline, after);
+            const newSecurity = introduced.filter(f => f.cwe || f.owasp);
+            const newStatic = introduced.filter(f => !(f.cwe || f.owasp));
+            staticAnalysisPassed = newStatic.length === 0;
+            securityPassed = newSecurity.length === 0;
 
             checks.push({
                 name: 'static_analysis',
                 passed: staticAnalysisPassed,
-                details: staticAnalysisPassed ? 'No errors' : 'Errors found in static analysis'
+                details: staticAnalysisPassed
+                    ? 'No new errors introduced'
+                    : `New errors: ${newStatic.map(f => `${f.rule} (${f.file}:${f.line})`).join(', ')}`
             });
-        } catch (error) {
-            checks.push({
-                name: 'static_analysis',
-                passed: false,
-                details: `Analysis failed: ${error}`
-            });
-            staticAnalysisPassed = false;
-        }
-
-        // Run security scan
-        let securityPassed = true;
-        try {
-            const securityResult = await bridge.call<Finding[]>('analyzers.analyzer', 'analyze', {
-                file: targetPath,
-                language: 'typescript',
-                analyzerType: 'security'
-            });
-
-            if (securityResult.success && securityResult.data) {
-                const critical = securityResult.data.filter(f => f.severity === 'critical');
-                securityPassed = critical.length === 0;
-            }
-
             checks.push({
                 name: 'security_scan',
                 passed: securityPassed,
-                details: securityPassed ? 'No critical issues' : 'Critical security issues found'
+                details: securityPassed
+                    ? 'No new security issues introduced'
+                    : `New security issues: ${newSecurity.map(f => `${f.rule} (${f.file}:${f.line})`).join(', ')}`
             });
         } catch (error) {
-            checks.push({
-                name: 'security_scan',
-                passed: false,
-                details: `Security scan failed: ${error}`
-            });
+            staticAnalysisPassed = false;
             securityPassed = false;
+            checks.push({ name: 'static_analysis', passed: false, details: `Analysis failed: ${error}` });
         }
 
-        // Run tests
+        // Tests
         let testsRun = 0;
         let testsPassed = 0;
-        try {
-            // TODO: Implement actual test running via Python bridge
-            // For now, simulate
-            testsRun = 10;
-            testsPassed = 10;
-
-            checks.push({
-                name: 'tests',
-                passed: testsRun === testsPassed,
-                details: `${testsPassed}/${testsRun} tests passed`
-            });
-        } catch (error) {
-            checks.push({
-                name: 'tests',
-                passed: false,
-                details: `Test execution failed: ${error}`
-            });
+        let testsSkippedReason: string | undefined;
+        const framework = detectTestFramework(targetPath);
+        if (!context.runTests) {
+            testsSkippedReason = 'Test run disabled in configuration';
+        } else if (framework === 'unknown') {
+            testsSkippedReason = 'No test suite detected';
+        } else {
+            try {
+                const result = await runTests(targetPath, framework);
+                testsRun = result.total;
+                testsPassed = result.passed_count;
+                const baseline = context.baselineTests;
+                const notWorse = !!baseline && !baseline.passed && result.failed <= baseline.failed && result.total >= baseline.total;
+                const passed = result.passed || notWorse;
+                checks.push({
+                    name: 'tests',
+                    passed,
+                    details: result.passed
+                        ? `${testsPassed}/${testsRun} tests passed (${framework})`
+                        : notWorse
+                            ? `${result.failed} test(s) failing, same as before the fixes`
+                            : `${result.failed} test(s) failing after fixes (${framework})`
+                });
+            } catch (error) {
+                checks.push({ name: 'tests', passed: false, details: `Test execution failed: ${error}` });
+            }
+        }
+        if (testsSkippedReason) {
+            checks.push({ name: 'tests', passed: true, details: `Skipped: ${testsSkippedReason}` });
         }
 
         const allPassed = checks.every(c => c.passed);
 
         logger.logVerification(allPassed, {
-            checks: checks.map(c => ({ name: c.name, passed: c.passed }))
+            testsRun,
+            testsPassed,
+            checks: checks.map(c => ({ name: c.name, passed: c.passed, details: c.details }))
         });
 
         return {
             passed: allPassed,
             testsRun,
             testsPassed,
+            testsSkippedReason,
             staticAnalysisPassed,
             securityPassed,
             checks
@@ -196,9 +223,9 @@ export class DecisionEngine {
     }
 
     private checkModeAllows(
-        patch: Patch,
+        _patch: Patch,
         finding: Finding,
-        capabilities: ReturnType<typeof getCapabilities>
+        _capabilities: ReturnType<typeof getCapabilities>
     ): CheckResult {
         // In CI mode, no auto-fixes allowed
         if (this.mode === ExecutionMode.CI) {
@@ -284,8 +311,15 @@ export class DecisionEngine {
             /rm\s+-rf/i
         ];
 
+        // Only the lines the patch actually changes matter, not the
+        // surrounding context lines of the diff.
+        const changedLines = patch.diff
+            .split('\n')
+            .filter(l => (l.startsWith('+') || l.startsWith('-')) && !l.startsWith('+++') && !l.startsWith('---'))
+            .join('\n');
+
         for (const pattern of unsafePatterns) {
-            if (pattern.test(patch.diff) || pattern.test(patch.file)) {
+            if (pattern.test(changedLines) || pattern.test(path.basename(patch.file))) {
                 return {
                     name: 'safety_check',
                     passed: false,
@@ -294,8 +328,8 @@ export class DecisionEngine {
             }
         }
 
-        // Check diff size
-        const diffLines = patch.diff.split('\n').length;
+        // Check diff size (changed lines only)
+        const diffLines = changedLines.split('\n').filter(Boolean).length;
         if (diffLines > 100) {
             return {
                 name: 'safety_check',

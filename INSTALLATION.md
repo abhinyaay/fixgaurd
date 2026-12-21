@@ -19,8 +19,8 @@ fixguard --version
 |-----------|-------------|
 | Node.js | v18 or higher |
 | npm | v9 or higher |
-| Git | v2.0 or higher |
-| Python | v3.9+ (optional, for Python analysis) |
+| Git | optional |
+| Python | v3.8+ (required: runs the analysis layer) |
 
 ---
 
@@ -40,8 +40,8 @@ fixguard --help
 
 ```bash
 # Clone repository
-git clone https://github.com/your-org/fixguard.git
-cd fixguard
+git clone https://github.com/abhinyaay/fixgaurd.git
+cd fixgaurd
 
 # Install dependencies
 npm install
@@ -145,9 +145,12 @@ pip install bandit
 Run this checklist:
 
 ```bash
+# 0. Check everything at once
+fixguard doctor .
+
 # 1. Check FixGuard
 fixguard --version
-# Expected: 0.1.0
+# Expected: 0.2.0
 
 # 2. Check Node.js
 node --version

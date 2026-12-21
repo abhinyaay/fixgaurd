@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        node: [18, 20, 22]
+        python: ['3.12']
+        include:
+          - os: ubuntu-latest
+            node: 20
+            python: '3.9'
+          - os: macos-latest
+            node: 20
+            python: '3.12'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          python -m pip install pytest
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+      - name: TypeScript tests
+        run: npm test
+
+      - name: Python tests
+        run: npm run test:python
+
+      - name: Smoke test the CLI
+        run: |
+          node dist/cli/cli.js --version
+          node dist/cli/cli.js doctor .
+          node dist/cli/cli.js scan src --ci --fail-on critical -q

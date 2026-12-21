@@ -1,0 +1,6 @@
+{
+  "ignore": ["tests/**", "python/tests/**"],
+  "disabledRules": [],
+  "failOn": "error",
+  "runTests": true
+}

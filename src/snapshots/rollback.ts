@@ -1,137 +1,110 @@
 /**
  * Rollback Command Handler
- * 
- * Supports exact rollback to pre-run state by run-id
+ *
+ * Restores the exact pre-run content of every file a run modified.
  */
 
-import * as fs from 'fs';
 import * as path from 'path';
-import { revertToSnapshot } from './snapshot';
+import { SnapshotMetadata, findConflicts, listSnapshots, loadSnapshotMetadata, revertToSnapshot } from './snapshot';
 import { logger } from '../logging/logger';
 
 export interface RollbackResult {
     success: boolean;
     filesRestored: number;
+    files: string[];
+    runId?: string;
     reason?: string;
 }
 
 export interface RollbackOptions {
     dryRun?: boolean;
+    /** Directory that was scanned (defaults to the current directory) */
+    path?: string;
+    /** Overwrite files that were edited after the run */
+    force?: boolean;
+}
+
+/**
+ * Find a snapshot by run id (or "latest"), looking in the given directory
+ * and the current working directory.
+ */
+export function findSnapshot(runId: string, searchPath?: string): SnapshotMetadata | null {
+    const dirs = Array.from(new Set([searchPath ? path.resolve(searchPath) : null, process.cwd()].filter((d): d is string => !!d)));
+
+    for (const dir of dirs) {
+        if (runId === 'latest' || runId === 'last') {
+            const candidate = listSnapshots(dir).find(s => s.files.length > 0 && !s.rolledBackAt);
+            if (candidate) return candidate;
+            continue;
+        }
+        const exact = loadSnapshotMetadata(dir, runId);
+        if (exact) return exact;
+        // Allow a unique prefix of the run id, like git short hashes
+        const matches = listSnapshots(dir).filter(s => s.runId.startsWith(runId));
+        if (matches.length === 1) return matches[0];
+    }
+    return null;
 }
 
 /**
  * Rollback changes from a specific run
  */
 export async function rollback(runId: string, options: RollbackOptions = {}): Promise<RollbackResult> {
-    // Search for snapshot in multiple locations
-    const searchPaths = [
-        process.cwd(),
-        path.join(process.cwd(), '.fixguard', 'snapshots')
-    ];
-
-    // Also check log files to find the target path
-    const logPath = path.join(process.cwd(), '.fixguard', 'logs', `${runId}.json`);
-    if (fs.existsSync(logPath)) {
-        try {
-            const logData = JSON.parse(fs.readFileSync(logPath, 'utf-8'));
-            const snapshotEntry = logData.find((e: Record<string, unknown>) =>
-                e.action === 'Snapshot created' && e.details
-            );
-            if (snapshotEntry?.details?.targetPath) {
-                searchPaths.unshift(snapshotEntry.details.targetPath);
-            }
-        } catch {
-            // Ignore parse errors
-        }
-    }
-
-    let metadataPath: string | null = null;
-    let snapshotDir: string | null = null;
-
-    for (const basePath of searchPaths) {
-        const possibleDir = basePath.endsWith('snapshots')
-            ? basePath
-            : path.join(basePath, '.fixguard', 'snapshots');
-        const possiblePath = path.join(possibleDir, `${runId}.json`);
-
-        if (fs.existsSync(possiblePath)) {
-            metadataPath = possiblePath;
-            snapshotDir = possibleDir;
-            break;
-        }
-    }
-
-    // Check if snapshot exists
-    if (!metadataPath || !snapshotDir) {
+    const metadata = findSnapshot(runId, options.path);
+    if (!metadata) {
         return {
             success: false,
             filesRestored: 0,
-            reason: `Snapshot not found for run ID: ${runId}`
+            files: [],
+            reason: runId === 'latest' || runId === 'last'
+                ? 'No run with changes to roll back was found'
+                : `Snapshot not found for run ID: ${runId}`
+        };
+    }
+
+    const files = metadata.files.map(f => f.path);
+
+    if (options.dryRun) {
+        const conflicts = findConflicts(metadata);
+        logger.info('Dry run - would rollback', { runId: metadata.runId, files });
+        return {
+            success: true,
+            runId: metadata.runId,
+            filesRestored: files.length,
+            files,
+            reason: conflicts.length ? `Edited since the run (needs --force): ${conflicts.join(', ')}` : undefined
         };
     }
 
     try {
-        const metadata = JSON.parse(fs.readFileSync(metadataPath, 'utf-8'));
-        const patchCount = metadata.patches?.length || 0;
-
-        if (options.dryRun) {
-            logger.info('Dry run - would rollback', { runId, patchCount, targetPath: metadata.targetPath });
-            return {
-                success: true,
-                filesRestored: patchCount,
-                reason: 'Dry run - no changes made'
-            };
-        }
-
-        // Perform the rollback using the stored target path
-        await revertToSnapshot(runId);
-        logger.logRollback(runId, true);
-
-        return {
-            success: true,
-            filesRestored: patchCount
-        };
+        const result = await revertToSnapshot(metadata.runId, metadata.targetPath, { force: options.force });
+        logger.logRollback(metadata.runId, true);
+        const touched = [...result.restored, ...result.deleted];
+        return { success: true, runId: metadata.runId, filesRestored: touched.length, files: touched };
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
-        logger.error('Rollback failed', { runId, error: message });
-        return {
-            success: false,
-            filesRestored: 0,
-            reason: message
-        };
+        logger.error('Rollback failed', { runId: metadata.runId, error: message });
+        return { success: false, runId: metadata.runId, filesRestored: 0, files: [], reason: message };
     }
 }
 
 /**
  * List available rollback points
  */
-export async function listRollbackPoints(): Promise<Array<{
+export async function listRollbackPoints(baseDir: string = process.cwd()): Promise<Array<{
     runId: string;
     createdAt: string;
+    command?: string;
     patchCount: number;
+    fileCount: number;
+    rolledBack: boolean;
 }>> {
-    const cwd = process.cwd();
-    const snapshotDir = path.join(cwd, '.fixguard', 'snapshots');
-
-    if (!fs.existsSync(snapshotDir)) {
-        return [];
-    }
-
-    const files = fs.readdirSync(snapshotDir).filter(f => f.endsWith('.json'));
-    const points = [];
-
-    for (const file of files) {
-        try {
-            const metadata = JSON.parse(fs.readFileSync(path.join(snapshotDir, file), 'utf-8'));
-            points.push({
-                runId: metadata.runId,
-                createdAt: metadata.createdAt,
-                patchCount: metadata.patches?.length || 0
-            });
-        } catch {
-            // Skip invalid files
-        }
-    }
-
-    return points.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    return listSnapshots(baseDir).map(s => ({
+        runId: s.runId,
+        createdAt: s.createdAt,
+        command: s.command,
+        patchCount: s.patches.length,
+        fileCount: s.files.length,
+        rolledBack: !!s.rolledBackAt
+    }));
 }

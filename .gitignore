@@ -1,6 +1,6 @@
 # Dependencies
 node_modules/
-python/__pycache__/
+__pycache__/
 *.pyc
 
 # Build output
@@ -16,8 +16,8 @@ dist/
 .DS_Store
 Thumbs.db
 
-# ProofFix runtime files
-.prooffix/
+# FixGuard runtime files
+.fixguard/
 
 # Logs
 *.log
