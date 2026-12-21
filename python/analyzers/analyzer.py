@@ -30,6 +30,8 @@ from common import (  # noqa: E402
 
 JS_EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx")
 PY_EXTENSIONS = (".py", ".pyw")
+GO_EXTENSIONS = (".go",)
+SHELL_EXTENSIONS = (".sh", ".bash")
 SECRET_EXTENSIONS = JS_EXTENSIONS + PY_EXTENSIONS + (
     ".json", ".yaml", ".yml", ".env", ".toml", ".ini", ".cfg", ".properties",
     ".sh", ".rb", ".go", ".java", ".php", ".cs", ".tf",
@@ -65,6 +67,9 @@ def tool_status(target: str = ".") -> dict:
         "ruff": tool_available("ruff"),
         "bandit": tool_available("bandit"),
         "npm": tool_available("npm"),
+        "go": tool_available("go"),
+        "shellcheck": tool_available("shellcheck"),
+        "pip_audit": tool_available("pip-audit"),
         "git": tool_available("git"),
     }
 
@@ -113,6 +118,12 @@ def run_static_analysis(file: str, language: str, ignore: list) -> list[Finding]
             findings = run_builtin_rules(file, PY_EXTENSIONS, PY_LINT_RULES, ignore, check_final_newline=True)
         # Ruff's default rule set has no mutable-default check, so this always runs
         return findings + run_python_ast_rules(file, ignore, unused_imports=not ok)
+    if language == "go":
+        return run_go_vet(file, ignore)[0]
+    if language == "shell":
+        findings, ok = run_shellcheck(file, ignore)
+        return findings if ok else run_builtin_rules(file, SHELL_EXTENSIONS, SHELL_LINT_RULES, ignore) + \
+            run_shell_strict_mode_check(file, ignore)
     return []
 
 
@@ -124,6 +135,11 @@ def run_security_analysis(file: str, language: str, ignore: list) -> list[Findin
     elif language == "python":
         bandit_findings, ok = run_bandit(file)
         findings.extend(bandit_findings if ok else run_builtin_rules(file, PY_EXTENSIONS, PY_SECURITY_RULES, ignore))
+        findings.extend(run_pip_audit(file, ignore))
+    elif language == "go":
+        findings.extend(run_builtin_rules(file, GO_EXTENSIONS, GO_SECURITY_RULES, ignore))
+    elif language == "shell":
+        findings.extend(run_builtin_rules(file, SHELL_EXTENSIONS, SHELL_SECURITY_RULES, ignore))
     return findings
 
 
@@ -340,7 +356,7 @@ PY_SECURITY_RULES = [
 
 def _strip_comment(line: str, ext: str) -> str:
     stripped = line.lstrip()
-    if ext in PY_EXTENSIONS:
+    if ext in PY_EXTENSIONS or ext in SHELL_EXTENSIONS:
         return "" if stripped.startswith("#") else line
     if stripped.startswith(("//", "/*", "*")):
         return ""
@@ -373,7 +389,8 @@ def run_builtin_rules(
             line = _strip_comment(raw.rstrip("\r\n"), ext)
             if not line:
                 continue
-            code_only = blank_strings(line)
+            # Shell variables live inside "..." so shell rules always see the raw line
+            code_only = line if ext in SHELL_EXTENSIONS else blank_strings(line)
             for rule, regex, severity, message, category, cwe, owasp in compiled:
                 # Lint rules look at code only; security rules may need strings
                 match = regex.search(code_only if category == "lint" else line)
@@ -760,6 +777,158 @@ def check_compose_file(filepath: str) -> list[Finding]:
     return findings
 
 
+K8S_WORKLOAD_KINDS = {
+    "pod", "deployment", "statefulset", "daemonset", "replicaset", "job", "cronjob", "replicationcontroller",
+}
+K8S_LINE_RULES = [
+    (re.compile(r"^\s*privileged\s*:\s*true\b", re.I), "k8s-privileged", "error",
+     "Container runs privileged (full access to the node)", "CWE-250"),
+    (re.compile(r"^\s*allowPrivilegeEscalation\s*:\s*true\b", re.I), "k8s-privilege-escalation", "warning",
+     "allowPrivilegeEscalation is enabled", "CWE-250"),
+    (re.compile(r"^\s*(runAsUser\s*:\s*0\s*$|runAsNonRoot\s*:\s*false\b)", re.I), "k8s-runs-as-root", "warning",
+     "Container is configured to run as root", "CWE-250"),
+    (re.compile(r"^\s*host(Network|PID|IPC)\s*:\s*true\b"), "k8s-host-namespace", "error",
+     "Pod shares the node's network/PID/IPC namespace", "CWE-668"),
+    (re.compile(r"^\s*hostPath\s*:"), "k8s-hostpath-volume", "warning",
+     "hostPath volume exposes the node's filesystem to the pod", "CWE-668"),
+    (re.compile(r"^\s*-?\s*add\s*:\s*\[?.*\b(SYS_ADMIN|NET_ADMIN|ALL)\b"), "k8s-dangerous-capability", "error",
+     "Dangerous Linux capability added", "CWE-250"),
+]
+
+
+def _strip_yaml_comment(line: str) -> str:
+    return re.sub(r"\s+#.*$", "", line) if not line.lstrip().startswith("#") else ""
+
+
+def check_kubernetes_file(filepath: str) -> list[Finding]:
+    """Line-based checks for Kubernetes manifests (and Helm templates)."""
+    lines = read_lines(filepath)
+    if lines is None:
+        return []
+    findings: list[Finding] = []
+    # Split into YAML documents
+    documents: list[list[tuple[int, str]]] = [[]]
+    for num, raw in enumerate(lines, 1):
+        if raw.strip() == "---":
+            documents.append([])
+        else:
+            documents[-1].append((num, raw.rstrip("\r\n")))
+
+    for doc in documents:
+        text = "\n".join(line for _, line in doc)
+        kind_match = re.search(r"^kind\s*:\s*(\w+)", text, re.M)
+        if not kind_match or not re.search(r"^apiVersion\s*:", text, re.M):
+            continue
+        kind = kind_match.group(1).lower()
+        has_resources = False
+        for num, raw in doc:
+            line = _strip_yaml_comment(raw)
+            if not line.strip() or "fixguard-ignore" in raw:
+                continue
+            if re.match(r"^\s*resources\s*:", line):
+                has_resources = True
+            for regex, rule, severity, message, cwe in K8S_LINE_RULES:
+                if regex.search(line):
+                    findings.append(_infra_finding(rule, severity, num, message, filepath, cwe, "A05:2021"))
+            image = re.match(r"^\s*-?\s*image\s*:\s*[\"']?([^\s\"']+)", line)
+            if image:
+                ref = image.group(1)
+                name = ref.rsplit("/", 1)[-1]
+                if "@sha256:" not in ref and "{{" not in ref and (":" not in name or name.endswith(":latest")):
+                    findings.append(_infra_finding(
+                        "k8s-unpinned-image", "warning", num,
+                        f"Image '{ref}' is not pinned to a version", filepath, "CWE-1357", "A06:2021"))
+        if kind in K8S_WORKLOAD_KINDS and not has_resources:
+            first = doc[0][0] if doc else 1
+            kind_line = next((n for n, l in doc if re.match(r"^kind\s*:", l)), first)
+            findings.append(_infra_finding(
+                "k8s-no-resource-limits", "info", kind_line,
+                f"{kind_match.group(1)} sets no CPU/memory resources (one pod can starve the node)",
+                filepath, "CWE-770", "A05:2021"))
+    return findings
+
+
+TF_RULES = [
+    (re.compile(r"^\s*acl\s*=\s*\"public-read(-write)?\""), "tf-public-bucket", "error",
+     "Storage bucket is publicly readable", "CWE-200", "A01:2021"),
+    (re.compile(r"^\s*(block_public_acls|block_public_policy|ignore_public_acls|restrict_public_buckets)\s*=\s*false\b"),
+     "tf-public-access-block-disabled", "warning", "Public access block is turned off", "CWE-200", "A01:2021"),
+    (re.compile(r"^\s*publicly_accessible\s*=\s*true\b"), "tf-public-database", "error",
+     "Database is reachable from the internet", "CWE-668", "A05:2021"),
+    (re.compile(r"^\s*(storage_)?encrypted\s*=\s*false\b"), "tf-unencrypted-storage", "warning",
+     "Storage encryption is disabled", "CWE-311", "A02:2021"),
+    (re.compile(r"^\s*enable_logging\s*=\s*false\b|^\s*logging\s*=\s*false\b"), "tf-logging-disabled", "info",
+     "Logging is disabled", "CWE-778", "A09:2021"),
+]
+SENSITIVE_PORTS = {"22": "SSH", "3389": "RDP", "3306": "MySQL", "5432": "PostgreSQL", "6379": "Redis", "27017": "MongoDB"}
+
+
+def _top_level_blocks(lines: list[str]) -> list[tuple[int, int]]:
+    """(first_line, last_line) of each top-level `resource {...}` style block, 1-based."""
+    blocks: list[tuple[int, int]] = []
+    depth, start = 0, 0
+    for num, raw in enumerate(lines, 1):
+        code = re.sub(r"\s*(#|//).*$", "", raw)
+        code = re.sub(r'"(?:[^"\\]|\\.)*"', '""', code)
+        for ch in code:
+            if ch == "{":
+                if depth == 0:
+                    start = num
+                depth += 1
+            elif ch == "}" and depth > 0:
+                depth -= 1
+                if depth == 0:
+                    blocks.append((start, num))
+    return blocks
+
+
+def check_terraform_file(filepath: str) -> list[Finding]:
+    lines = read_lines(filepath)
+    if lines is None:
+        return []
+    findings: list[Finding] = []
+    blocks = _top_level_blocks(lines)
+    stack: list[str] = []  # headers of the enclosing blocks
+    block_start: list[int] = []
+    for num, raw in enumerate(lines, 1):
+        line = re.sub(r"\s*(#|//).*$", "", raw.rstrip("\r\n"))
+        if "fixguard-ignore" in raw:
+            line = ""
+        stripped = line.strip()
+        for regex, rule, severity, message, cwe, owasp in TF_RULES:
+            if regex.search(line):
+                findings.append(_infra_finding(rule, severity, num, message, filepath, cwe, owasp))
+        if re.search(r"(\"0\.0\.0\.0/0\"|\"::/0\")", line):
+            resource = next(("".join(lines[a - 1:b]) for a, b in blocks if a <= num <= b), "")
+            # Nested `ingress { ... }` blocks, or a standalone rule resource with type = "ingress"
+            is_ingress = any(h.startswith("ingress") for h in stack) or \
+                bool(re.search(r"\btype\s*=\s*\"ingress\"", resource)) or \
+                ("ingress" in resource.split("{", 1)[0] and "egress" not in " ".join(stack))
+            if is_ingress:
+                inner = "".join(lines[block_start[-1] - 1:num + 5]) if block_start else resource
+                port = next((p for p in SENSITIVE_PORTS
+                             if re.search(rf"\b(from_port|to_port|port)\s*=\s*{p}\b", inner)), None)
+                where = f"on {SENSITIVE_PORTS[port]} (port {port})" if port else "(0.0.0.0/0)"
+                findings.append(_infra_finding(
+                    "tf-open-ingress", "error" if port else "warning", num,
+                    f"Ingress open to the whole internet {where}", filepath, "CWE-284", "A01:2021"))
+        code = re.sub(r'"(?:[^"\\]|\\.)*"', '""', line)
+        for _ in range(code.count("{")):
+            stack.append(stripped.lower())
+            block_start.append(num)
+        for _ in range(code.count("}")):
+            if stack:
+                stack.pop()
+                block_start.pop()
+    return findings
+
+
+def _looks_like_kubernetes(filepath: str) -> bool:
+    lines = read_lines(filepath) or []
+    head = "".join(lines[:200])
+    return bool(re.search(r"^apiVersion\s*:", head, re.M) and re.search(r"^kind\s*:", head, re.M))
+
+
 def run_infra_checks(path: str, ignore: list | None = None) -> list[Finding]:
     findings: list[Finding] = []
     for filepath in iter_files(path, (), ignore or []):
@@ -768,4 +937,194 @@ def run_infra_checks(path: str, ignore: list | None = None) -> list[Finding]:
             findings.extend(check_dockerfile(filepath))
         elif _is_compose_file(name):
             findings.extend(check_compose_file(filepath))
+        elif name.endswith(".tf"):
+            findings.extend(check_terraform_file(filepath))
+        elif name.endswith((".yaml", ".yml")) and _looks_like_kubernetes(filepath):
+            findings.extend(check_kubernetes_file(filepath))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Go: `go vet` when Go is installed, built-in security rules always
+# ---------------------------------------------------------------------------
+
+GO_SECURITY_RULES = [
+    ("go-sql-injection", r"\.(Query|QueryRow|Exec)(Context)?\s*\(.*(\"\s*\+|fmt\.Sprintf\()", "critical",
+     "SQL query built with string concatenation or Sprintf", "security", "CWE-89", "A03:2021"),
+    ("go-tls-insecure", r"InsecureSkipVerify\s*:\s*true", "error",
+     "TLS certificate verification is disabled", "security", "CWE-295", "A02:2021"),
+    ("go-command-injection", r"exec\.Command(Context)?\s*\((ctx,\s*)?\"(sh|bash)\"\s*,\s*\"-c\"", "warning",
+     "Command run through a shell (injection risk if any part is user input)", "security", "CWE-78", "A03:2021"),
+    ("go-weak-hash", r"\b(md5|sha1)\.(New|Sum)\s*\(", "info",
+     "Weak hash function (fine for checksums, not for passwords)", "security", "CWE-327", "A02:2021"),
+    ("go-http-no-timeouts", r"\bhttp\.ListenAndServe(TLS)?\s*\(", "info",
+     "http.ListenAndServe has no timeouts; use an http.Server with ReadTimeout/WriteTimeout", "security", "CWE-400", "A05:2021"),
+]
+
+GO_VET_LINE = re.compile(r"^(?:vet: )?(.+?\.go):(\d+):(\d+): (.+)$")
+
+
+def _go_modules(path: str, ignore: list) -> list[str]:
+    if os.path.isfile(path):
+        path = os.path.dirname(path) or "."
+    modules = sorted({os.path.dirname(p) for p in iter_files(path, ("go.mod",), ignore) if os.path.basename(p) == "go.mod"})
+    return modules
+
+
+def run_go_vet(path: str, ignore: list | None = None) -> tuple[list[Finding], bool]:
+    """`go vet ./...` in every module under ``path``. Never downloads modules."""
+    if not tool_available("go"):
+        return [], False
+    findings: list[Finding] = []
+    env = {**os.environ, "GOPROXY": "off", "GOFLAGS": "-mod=mod", "GOTOOLCHAIN": "local"}
+    for module in _go_modules(path, ignore or []):
+        try:
+            result = subprocess.run(["go", "vet", "./..."], cwd=module, capture_output=True, text=True,
+                                    timeout=TOOL_TIMEOUT, env=env)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for line in (result.stderr + result.stdout).splitlines():
+            match = GO_VET_LINE.match(line.strip())
+            if not match:
+                continue
+            file = os.path.normpath(os.path.join(module, match.group(1)))
+            findings.append(Finding(
+                rule="go-vet", severity="warning", line=int(match.group(2)), column=int(match.group(3)),
+                message=match.group(4), file=file, category="lint", tool="go-vet",
+            ))
+    return findings, True
+
+
+# ---------------------------------------------------------------------------
+# Shell scripts: ShellCheck when installed, built-in rules otherwise
+# ---------------------------------------------------------------------------
+
+SHELL_LINT_RULES = [
+    ("sh-rm-unguarded-var", r"\brm\s+-[a-zA-Z]*r[a-zA-Z]*\s+[\"']?\$\{?\w+\}?(?![\w:?])", "error",
+     "rm -r on a variable that may be empty (use \"${VAR:?}\")", "lint", "", ""),
+    ("sh-unquoted-var-test", r"\[\s+\$\w+\s+(=|==|!=|-eq|-ne)\s", "warning",
+     "Unquoted variable in a test breaks when it is empty or has spaces", "lint", "", ""),
+    ("sh-backticks", r"`[^`]+`", "info",
+     "Use $(...) instead of backticks", "lint", "", ""),
+]
+
+SHELL_SECURITY_RULES = [
+    ("sh-curl-pipe-shell", r"\b(curl|wget)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da)?sh\b", "error",
+     "Downloaded script is piped straight into a shell without verification", "security", "CWE-494", "A08:2021"),
+    ("sh-eval", r"(^\s*|[;&|]\s*)eval\s", "warning",  # fixguard-ignore
+     "eval runs its argument as code", "security", "CWE-95", "A03:2021"),
+    ("sh-world-writable", r"\bchmod\s+(-R\s+)?(0?777|a\+w|o\+w)\b", "warning",
+     "File made writable by every user", "security", "CWE-732", "A01:2021"),
+    ("sh-tls-insecure", r"\bcurl\b.*\s(-k|--insecure)\b|\bwget\b.*--no-check-certificate", "error",
+     "TLS certificate verification is disabled", "security", "CWE-295", "A02:2021"),
+]
+
+
+def run_shell_strict_mode_check(path: str, ignore: list) -> list[Finding]:
+    """Scripts without `set -e` keep running after a failed command."""
+    findings: list[Finding] = []
+    for filepath in iter_files(path, SHELL_EXTENSIONS, ignore):
+        lines = read_lines(filepath) or []
+        code = [ln for ln in lines if ln.strip() and not ln.lstrip().startswith("#")]
+        if len(code) < 3:
+            continue
+        # Any `set -...` line means the author chose their options (e.g. `set -uo pipefail`
+        # in a script that has to inspect exit codes itself)
+        if not any(re.match(r"^\s*set\s+[-+][a-zA-Z]|^\s*set\s+-o\s+\w", ln) for ln in lines):
+            findings.append(Finding(
+                rule="sh-no-errexit", severity="info", line=1, column=1,
+                message="Script continues after errors; add 'set -euo pipefail' near the top",
+                file=filepath, category="lint", tool="fixguard-builtin",
+            ))
+    return findings
+
+
+SHELLCHECK_SEVERITY = {"error": "error", "warning": "warning", "info": "info", "style": "info"}
+
+
+def run_shellcheck(path: str, ignore: list | None = None) -> tuple[list[Finding], bool]:
+    if not tool_available("shellcheck"):
+        return [], False
+    files = list(iter_files(path, SHELL_EXTENSIONS, ignore or []))
+    findings: list[Finding] = []
+    for start in range(0, len(files), 200):
+        batch = files[start:start + 200]
+        try:
+            result = subprocess.run(["shellcheck", "-f", "json", *batch], capture_output=True, text=True, timeout=TOOL_TIMEOUT)
+            items = json.loads(result.stdout or "[]")
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            return [], False
+        for item in items:
+            findings.append(Finding(
+                rule=f"SC{item.get('code')}", severity=SHELLCHECK_SEVERITY.get(item.get("level"), "warning"),
+                line=int(item.get("line", 1)), column=int(item.get("column", 1)),
+                message=item.get("message", ""), file=item.get("file", ""), category="lint", tool="shellcheck",
+            ))
+    return findings, True
+
+
+# ---------------------------------------------------------------------------
+# Python dependencies: pip-audit when installed
+# ---------------------------------------------------------------------------
+
+PINNED_REQUIREMENT = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[[^\]]*\])?\s*==\s*([A-Za-z0-9.+!_-]+)\s*(;.*)?(#.*)?$")
+
+
+def _requirement_files(path: str, ignore: list) -> list[str]:
+    base = path if os.path.isdir(path) else (os.path.dirname(path) or ".")
+    return [p for p in iter_files(base, (".txt",), ignore) if re.match(r"requirements.*\.txt$", os.path.basename(p))]
+
+
+def run_pip_audit(path: str, ignore: list | None = None) -> list[Finding]:
+    """Known vulnerabilities in pinned requirements (name==version) via pip-audit.
+
+    Only pinned lines are audited, with --no-deps --disable-pip, so nothing is
+    installed or resolved; pip-audit looks the versions up in the PyPI
+    vulnerability database.
+    """
+    if not tool_available("pip-audit"):
+        return []
+    import tempfile
+    findings: list[Finding] = []
+    for req_file in _requirement_files(path, ignore or []):
+        pinned: dict[str, tuple[int, str]] = {}
+        for num, line in enumerate(read_lines(req_file) or [], 1):
+            match = PINNED_REQUIREMENT.match(line.strip())
+            if match:
+                pinned[match.group(1).lower().replace("_", "-")] = (num, f"{match.group(1)}=={match.group(3)}")
+        if not pinned:
+            continue
+        with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False) as handle:
+            handle.write("\n".join(spec for _, spec in pinned.values()) + "\n")
+            temp = handle.name
+        try:
+            result = subprocess.run(
+                ["pip-audit", "-r", temp, "--no-deps", "--disable-pip", "--progress-spinner", "off", "-f", "json"],
+                capture_output=True, text=True, timeout=TOOL_TIMEOUT,
+            )
+            data = json.loads(result.stdout or "{}")
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
+            continue
+        finally:
+            os.unlink(temp)
+        dependencies = data.get("dependencies", []) if isinstance(data, dict) else data
+        for dep in dependencies:
+            vulns = dep.get("vulns") or []
+            if not vulns:
+                continue
+            name = str(dep.get("name", "")).lower().replace("_", "-")
+            line = pinned.get(name, (1, ""))[0]
+            ids = []
+            for v in vulns:
+                aliases = [a for a in v.get("aliases", []) if a.startswith("CVE-")]
+                ids.append(aliases[0] if aliases else v.get("id", "?"))
+            fixes = sorted({fv for v in vulns for fv in v.get("fix_versions", [])})
+            message = f"{dep.get('name')} {dep.get('version')} has {len(vulns)} known vulnerabilit{'y' if len(vulns) == 1 else 'ies'}: " + \
+                ", ".join(ids[:3]) + (" …" if len(ids) > 3 else "")
+            if fixes:
+                message += f" (fixed in {fixes[0]})"
+            findings.append(Finding(
+                rule="pip-audit", severity="error", line=line, column=1, message=message, file=req_file,
+                category="dependency", cwe="CWE-1395", owasp="A06:2021", tool="pip-audit",
+            ))
     return findings

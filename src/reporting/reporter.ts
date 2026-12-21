@@ -6,6 +6,7 @@
  * - html      (self-contained page, no external assets)
  * - json      (the full run record)
  * - sarif     (SARIF 2.1.0 for GitHub code scanning and other CI tools)
+ * - summary   (short markdown for pull request comments and CI job summaries)
  */
 
 import * as fs from 'fs';
@@ -17,9 +18,12 @@ import { countBySeverity, isSecurityFinding } from '../core/findings';
 import { severityRank } from '../core/severity';
 import { HOMEPAGE, VERSION } from '../version';
 
-export type ReportFormat = 'markdown' | 'json' | 'sarif' | 'html';
+export type ReportFormat = 'markdown' | 'json' | 'sarif' | 'html' | 'summary';
 
-export const REPORT_FORMATS: ReportFormat[] = ['markdown', 'json', 'sarif', 'html'];
+export const REPORT_FORMATS: ReportFormat[] = ['markdown', 'json', 'sarif', 'html', 'summary'];
+
+/** Marker that lets CI find and update its previous comment */
+export const SUMMARY_MARKER = '<!-- fixguard-summary -->';
 
 export interface ReportOptions {
     format: ReportFormat | string;
@@ -35,7 +39,7 @@ export function parseReportFormat(value: string): ReportFormat {
 }
 
 export function reportExtension(format: ReportFormat): string {
-    return format === 'markdown' ? 'md' : format === 'sarif' ? 'sarif.json' : format;
+    return format === 'markdown' || format === 'summary' ? 'md' : format === 'sarif' ? 'sarif.json' : format;
 }
 
 /**
@@ -74,6 +78,8 @@ export function renderReport(record: RunRecord, format: ReportFormat): string {
             return generateSarifReport(record);
         case 'html':
             return generateHtmlReport(record);
+        case 'summary':
+            return generateSummaryReport(record);
         default:
             throw new Error(`Unknown format: ${format}`);
     }
@@ -381,4 +387,54 @@ export function generateHtmlReport(data: RunRecord): string {
 </body>
 </html>
 `;
+}
+
+const SEVERITY_ICON: Record<string, string> = { critical: '🔴', error: '🟠', warning: '🟡', info: '🔵' };
+
+function mdCell(text: string): string {
+    return text.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ');
+}
+
+/**
+ * A short markdown summary for pull request comments and CI job summaries:
+ * counts, scope, and the most severe findings with file:line.
+ */
+export function generateSummaryReport(record: RunRecord, maxRows = 25): string {
+    const findings = [...record.findings].sort((a, b) =>
+        severityRank(b.severity) - severityRank(a.severity) ||
+        String(a.file).localeCompare(String(b.file)) || a.line - b.line);
+    const counts = countBySeverity(findings);
+    const breakdown = (['critical', 'error', 'warning', 'info'] as const)
+        .filter(s => counts[s]).map(s => `${counts[s]} ${s}`).join(', ');
+    const noun = record.changedScope || record.baselinedCount ? 'new finding' : 'finding';
+    const lines = [SUMMARY_MARKER];
+
+    if (findings.length === 0) {
+        lines.push(`### ✅ FixGuard: no ${noun}s`);
+    } else {
+        lines.push(`### 🛡️ FixGuard: ${findings.length} ${noun}${findings.length === 1 ? '' : 's'} (${breakdown})`);
+    }
+
+    const scope: string[] = [];
+    if (record.changedScope) {
+        scope.push(record.changedScope.ref === 'staged'
+            ? `${record.changedScope.files} staged file(s)`
+            : `${record.changedScope.files} file(s) changed since \`${record.changedScope.ref}\``);
+    }
+    if (record.baselinedCount) scope.push(`${record.baselinedCount} known finding(s) hidden by the baseline`);
+    if (record.suppressedCount) scope.push(`${record.suppressedCount} suppressed`);
+    if (record.failOn && record.failOn !== 'none') scope.push(`fails on \`${record.failOn}\` and above`);
+    if (scope.length) lines.push('', `_${scope.join(' · ')}_`);
+
+    if (findings.length) {
+        lines.push('', '| | File | Rule | Message |', '|---|---|---|---|');
+        for (const f of findings.slice(0, maxRows)) {
+            lines.push(`| ${SEVERITY_ICON[f.severity] || ''} ${f.severity} | \`${mdCell(String(f.file))}:${f.line}\` | ` +
+                `\`${mdCell(f.rule)}\` | ${mdCell(f.message)} |`);
+        }
+        if (findings.length > maxRows) lines.push('', `…and ${findings.length - maxRows} more. Download the SARIF or run \`fixguard scan\` locally for the full list.`);
+    }
+
+    lines.push('', `<sub>FixGuard ${record.version} · run \`${record.runId.slice(0, 8)}\` · ${record.toolsUsed.join(', ') || 'built-in rules'}</sub>`);
+    return lines.join('\n') + '\n';
 }

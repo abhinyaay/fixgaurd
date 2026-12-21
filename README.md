@@ -6,14 +6,16 @@ A verifiable, local-first CLI for safe code evolution: find issues, fix the low-
 
 ## Features
 
-- 🔍 **Works out of the box** – JavaScript, TypeScript and Python. Uses ESLint, Ruff, Bandit and `npm audit` when installed, and falls back to built-in rules when they are not, so a scan is never silently empty.
+- 🔍 **Works out of the box** – JavaScript, TypeScript, Python, Go and shell scripts. Uses ESLint, Ruff, Bandit, `npm audit`, `pip-audit`, `go vet` and ShellCheck when installed, and falls back to built-in rules when they are not, so a scan is never silently empty.
 - 🔑 **Secret detection** – AWS, GitHub, OpenAI, Anthropic, Groq, Slack, Stripe and Google keys, private keys and hardcoded passwords. Secrets are never printed.
 - 🛡️ **Security hardening review** – SQL injection, XSS (stored and reflected), command injection, unsafe deserialization, disabled TLS checks, Flask debug mode, missing input validation and rate limiting, mapped to CWE and OWASP Top 10 (2021).
-- 🐳 **Dockerfile and compose checks** – unpinned base images, containers running as root, `curl | sh`, secrets baked in with `ENV`/`ARG`, privileged containers and mounted Docker sockets.
+- 🐳 **Infrastructure checks** – Dockerfiles and docker-compose (unpinned images, root, `curl | sh`, secrets in `ENV`), Kubernetes manifests (privileged, host namespaces, `hostPath`, root, no resource limits) and Terraform (public buckets and databases, SSH/RDP open to the internet, unencrypted storage).
+- 📐 **Your own rules** – add project-specific regex checks in the config file, no code needed.
 - 🔧 **Safe auto-fix** – only high-confidence, behaviour-preserving fixes are applied automatically; everything else is proposed for review.
-- ✅ **Verified changes** – after fixing, FixGuard re-runs the analysis and your test suite (Jest, Vitest, Mocha, pytest, `node --test`, `go test`, `npm test`). If anything got worse, every change is rolled back automatically.
+- ✅ **Verified changes** – after fixing, FixGuard re-runs the analysis and every test suite in the project (Jest, Vitest, Mocha, pytest, `node --test`, `go test`, `npm test`), each compared with its own baseline. If anything got worse, every change is rolled back automatically.
 - 📌 **Baselines** – adopt FixGuard on an existing codebase: `fixguard baseline` records today's findings so scans and CI only report new ones.
 - 🎯 **Changed files only** – `scan --changed` (uncommitted work), `--changed main` (this branch) or `--staged`, and a one-command git pre-commit hook.
+- 🤖 **GitHub Action** – one step that scans pull requests, comments with a summary (and keeps that comment up to date) and fails only on new problems.
 - ⏪ **Exact rollback** – each modified file is backed up before it is touched. `fixguard rollback latest` restores them without touching any of your other uncommitted work.
 - 📊 **Reports** – Markdown, self-contained HTML, JSON and SARIF 2.1.0 (GitHub code scanning).
 - 🔮 **AI heal loop (optional)** – runs your tests and asks a local (Ollama) or cloud model to fix the code under a failing test, keeping a change only if tests improve.
@@ -22,7 +24,7 @@ A verifiable, local-first CLI for safe code evolution: find issues, fix the low-
 
 - Node.js 18+
 - Python 3.8+ (the analysis layer; no Python packages required)
-- Optional: ESLint, Ruff, Bandit for deeper analysis; Ollama for `heal`
+- Optional: ESLint, Ruff, Bandit, pip-audit, Go, ShellCheck for deeper analysis; Ollama for `heal`
 
 Run `fixguard doctor` to see what is available.
 
@@ -81,7 +83,7 @@ Useful `scan` options:
 
 | Option | Description |
 |--------|-------------|
-| `--format <fmt>` / `--output <file>` | Write a report as part of the scan (stdout if no `--output`) |
+| `--format <fmt>` / `--output <file>` | Write a report as part of the scan (`markdown`, `html`, `json`, `sarif`, `summary`; stdout if no `--output`) |
 | `--fail-on <severity>` | Exit 1 when a finding reaches `info`, `warning`, `error`, `critical` (or `none`) |
 | `-y, --yes` | guided-refactor: apply every approved proposal without asking |
 | `--no-tests` | Skip running the test suite during verification |
@@ -115,6 +117,22 @@ Useful `scan` options:
 }
 ```
 
+Add your own checks (each line of each matching file is tested; they work with suppression comments, baselines and `--fail-on`):
+
+```json
+{
+  "customRules": [
+    {
+      "id": "no-prod-url",
+      "pattern": "api\\.mycompany\\.com",
+      "message": "Use the API_URL setting instead of the production URL",
+      "severity": "error",
+      "files": ["src/**"]
+    }
+  ]
+}
+```
+
 Suppress a single finding inline:
 
 ```js
@@ -125,6 +143,31 @@ eval(trustedCode);
 ```
 
 ## CI
+
+### GitHub Action
+
+```yaml
+name: FixGuard
+on: [pull_request]
+permissions:
+  contents: read
+  pull-requests: write   # for the summary comment
+jobs:
+  fixguard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: abhinyaay/fixgaurd@main    # pin to a release tag once one is published
+        with:
+          fail-on: error        # info | warning | error | critical | none
+          # changed: auto       # pull requests: only the files they change
+          # comment: 'true'     # post and update one summary comment
+          # upload-sarif: 'true'  # also needs security-events: write
+```
+
+The action needs Node.js 18+ and Python 3.8+, which GitHub's Ubuntu and macOS runners already have. It writes the summary to the job page, posts one pull request comment and updates it on later pushes, and sets the outputs `exit-code`, `findings` and `sarif-file`. A committed `.fixguard-baseline.json` is honoured.
+
+### Any CI
 
 ```yaml
 - run: npm install -g fixguard

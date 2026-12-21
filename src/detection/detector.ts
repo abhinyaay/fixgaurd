@@ -100,6 +100,11 @@ const LANGUAGE_SIGNATURES: Record<string, LanguageSignature> = {
         extensions: ['.kt', '.kts'],
         manifests: ['build.gradle.kts'],
         configFiles: []
+    },
+    shell: {
+        extensions: ['.sh', '.bash'],
+        manifests: [],
+        configFiles: []
     }
 };
 

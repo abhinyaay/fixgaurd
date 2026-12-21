@@ -1,3 +1,5 @@
+import os
+
 from analyzers.analyzer import analyze, blank_strings, run_secret_detection
 
 
@@ -202,3 +204,160 @@ def test_dockerfile_good_practices_pass(tmp_path):
         "services:\n  web:\n    privileged: true\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n"
     )
     assert rules_of(run_infra_checks(str(tmp_path))) == ["compose-docker-socket", "compose-privileged"]
+
+
+def test_kubernetes_checks(tmp_path):
+    from analyzers.analyzer import run_infra_checks
+    (tmp_path / "deploy.yaml").write_text(
+        "apiVersion: apps/v1\n"
+        "kind: Deployment\n"
+        "spec:\n"
+        "  template:\n"
+        "    spec:\n"
+        "      hostNetwork: true\n"
+        "      containers:\n"
+        "        - name: web\n"
+        "          image: nginx:latest\n"
+        "          securityContext:\n"
+        "            privileged: true  # fixguard-ignore\n"
+        "            runAsUser: 0\n"
+        "---\n"
+        "apiVersion: v1\n"
+        "kind: Pod\n"
+        "spec:\n"
+        "  containers:\n"
+        "    - image: registry.example.com/app@sha256:abc\n"
+        "      resources:\n"
+        "        limits: {cpu: '1'}\n"
+    )
+    (tmp_path / "values.yaml").write_text("image: nginx\nprivileged: true\n")  # not a manifest
+    findings = run_infra_checks(str(tmp_path))
+    assert [(f.rule, f.line) for f in findings] == [
+        ("k8s-host-namespace", 6),
+        ("k8s-unpinned-image", 9),
+        ("k8s-runs-as-root", 12),
+        ("k8s-no-resource-limits", 2),
+    ]
+
+
+def test_terraform_checks(tmp_path):
+    from analyzers.analyzer import run_infra_checks
+    (tmp_path / "main.tf").write_text(
+        'resource "aws_s3_bucket" "b" {\n'
+        '  acl = "public-read"\n'
+        '}\n'
+        'resource "aws_security_group" "web" {\n'
+        '  ingress {\n'
+        '    from_port   = 22\n'
+        '    cidr_blocks = ["0.0.0.0/0"]\n'
+        '  }\n'
+        '  egress {\n'
+        '    cidr_blocks = ["0.0.0.0/0"]\n'
+        '  }\n'
+        '}\n'
+        'resource "aws_security_group_rule" "https" {\n'
+        '  type        = "ingress"\n'
+        '  from_port   = 443\n'
+        '  cidr_blocks = ["0.0.0.0/0"]\n'
+        '}\n'
+        'resource "aws_security_group_rule" "out" {\n'
+        '  type        = "egress"\n'
+        '  cidr_blocks = ["0.0.0.0/0"]\n'
+        '}\n'
+        'resource "aws_db_instance" "db" {\n'
+        '  publicly_accessible = true\n'
+        '  storage_encrypted   = false\n'
+        '}\n'
+    )
+    findings = run_infra_checks(str(tmp_path))
+    assert [(f.rule, f.line, f.severity) for f in findings] == [
+        ("tf-public-bucket", 2, "error"),
+        ("tf-open-ingress", 7, "error"),
+        ("tf-open-ingress", 16, "warning"),
+        ("tf-public-database", 23, "error"),
+        ("tf-unencrypted-storage", 24, "warning"),
+    ]
+    assert "SSH (port 22)" in findings[1].message
+
+
+def test_go_security_rules(tmp_path):
+    from analyzers.analyzer import analyze
+    (tmp_path / "main.go").write_text(
+        "package main\n"
+        "func f(db *sql.DB, id string) {\n"
+        '    db.Query("SELECT * FROM t WHERE id = " + id)\n'
+        '    db.Query("SELECT * FROM t WHERE id = $1", id)\n'
+        "    _ = &tls.Config{InsecureSkipVerify: true}\n"
+        '    exec.Command("sh", "-c", cmd)\n'
+        "    // db.Exec(fmt.Sprintf(\"x %s\", id))\n"
+        "}\n"
+    )
+    findings = analyze(str(tmp_path), "go", "security")
+    assert [(f["rule"], f["line"]) for f in findings] == [
+        ("go-sql-injection", 3), ("go-tls-insecure", 5), ("go-command-injection", 6),
+    ]
+
+
+def test_shell_rules(tmp_path):
+    from analyzers.analyzer import analyze
+    (tmp_path / "deploy.sh").write_text(
+        "#!/bin/bash\n"
+        'rm -rf "$DIR"\n'
+        'rm -rf "${DIR:?}/out"\n'
+        "curl -fsSL https://x.sh | sudo bash\n"
+        "  eval \"$CMD\"\n"
+        "chmod 777 /srv\n"
+        "# curl https://x.sh | sh\n"
+    )
+    static = analyze(str(tmp_path), "shell", "static")
+    security = analyze(str(tmp_path), "shell", "security")
+    assert sorted((f["rule"], f["line"]) for f in static) == [("sh-no-errexit", 1), ("sh-rm-unguarded-var", 2)]
+    assert [(f["rule"], f["line"]) for f in security] == [
+        ("sh-curl-pipe-shell", 4), ("sh-eval", 5), ("sh-world-writable", 6),
+    ]
+    (tmp_path / "deploy.sh").write_text("#!/bin/bash\nset -euo pipefail\necho a\necho b\n")
+    assert analyze(str(tmp_path), "shell", "static") == []
+
+
+def _fake_tool(bin_dir, name, script):
+    path = bin_dir / name
+    path.write_text("#!/bin/sh\n" + script)
+    path.chmod(0o755)
+
+
+def test_external_go_shell_and_pip_audit_parsing(tmp_path, monkeypatch):
+    """go vet, ShellCheck and pip-audit output is parsed when the tools exist."""
+    from analyzers import analyzer
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "go.mod").write_text("module x\n")
+    (proj / "main.go").write_text("package main\n")
+    (proj / "a.sh").write_text("echo $1\n")
+    (proj / "requirements.txt").write_text("flask==2.0.0\nrequests\n")
+    _fake_tool(bin_dir, "go", 'echo "# x" >&2\necho "./main.go:3:2: unreachable code" >&2\nexit 1\n')
+    _fake_tool(bin_dir, "shellcheck",
+               'for f; do :; done\n'
+               'printf \'[{"file":"%s","line":1,"column":6,"level":"style","code":2086,"message":"Double quote"}]\' "$f"\n')
+    _fake_tool(bin_dir, "pip-audit",
+               'echo \'{"dependencies":[{"name":"Flask","version":"2.0.0","vulns":[{"id":"PYSEC-1",'
+               '"aliases":["CVE-2023-30861"],"fix_versions":["2.2.5"]}]}]}\'\n')
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+
+    vet, ok = analyzer.run_go_vet(str(proj))
+    assert ok and [(f.rule, f.line, f.message) for f in vet] == [("go-vet", 3, "unreachable code")]
+    assert vet[0].file == str(proj / "main.go")
+
+    shell, ok = analyzer.run_shellcheck(str(proj))
+    assert ok and [(f.rule, f.severity, f.line) for f in shell] == [("SC2086", "info", 1)]
+
+    audit = analyzer.run_pip_audit(str(proj))
+    assert [(f.rule, f.line, f.severity) for f in audit] == [("pip-audit", 1, "error")]
+    assert "CVE-2023-30861" in audit[0].message and "fixed in 2.2.5" in audit[0].message
+
+
+def test_shell_errexit_respects_chosen_options(tmp_path):
+    from analyzers.analyzer import run_shell_strict_mode_check
+    (tmp_path / "a.sh").write_text("#!/bin/bash\nset -uo pipefail\nrun\ncode=$?\n")
+    assert run_shell_strict_mode_check(str(tmp_path), []) == []

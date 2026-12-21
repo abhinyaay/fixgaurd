@@ -299,8 +299,9 @@ export function buildProgram(): Command {
     // Rules command
     program
         .command('rules')
-        .description('List the rules FixGuard can fix')
+        .description('List the rules FixGuard can fix, and your custom rules')
         .option('--python <path>', 'Python interpreter for the analysis layer')
+        .option('--config <path>', 'Configuration file with customRules')
         .action(async (options) => {
             const result = await getPythonBridge(options.python).availableFixers();
             if (!result.success || !result.data) fail(new Error(result.error), 'Listing rules');
@@ -310,6 +311,18 @@ export function buildProgram(): Command {
                 const how = rule.description.includes('manual') ? 'report only'
                     : rule.auto_fixable ? '--auto-fix' : 'guided-refactor';
                 console.log(`  ${rule.rule.padEnd(36)}${rule.confidence.toFixed(2).padStart(10)}  ${how.padEnd(20)}  ${chalk.gray(rule.description)}`);
+            }
+            try {
+                const { config, source } = loadConfig(process.cwd(), options.config);
+                if (config.customRules.length) {
+                    console.log(chalk.blue.bold(`\n📐 Custom rules`) + chalk.gray(` (${path.relative(process.cwd(), source || '') || source})\n`));
+                    for (const rule of config.customRules) {
+                        console.log(`  ${rule.id.padEnd(36)}${rule.severity.padEnd(10)}  ${chalk.gray(rule.message)}` +
+                            (rule.files ? chalk.gray(`  [${rule.files.join(', ')}]`) : ''));
+                    }
+                }
+            } catch (error) {
+                console.log(chalk.yellow(`\n⚠ ${error instanceof Error ? error.message : error}`));
             }
             console.log('');
         });

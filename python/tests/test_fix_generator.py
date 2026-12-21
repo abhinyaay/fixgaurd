@@ -3,10 +3,10 @@ import hashlib
 from fixers.fix_generator import generate_fix, get_available_fixers
 
 
-def fix(tmp_path, content, rule, line, mode="safe-fix", name="m.py"):
+def fix(tmp_path, content, rule, line, mode="safe-fix", name="m.py", column=0):
     path = tmp_path / name
     path.write_text(content)
-    return generate_fix(str(path), {"rule": rule, "line": line}, mode)
+    return generate_fix(str(path), {"rule": rule, "line": line, "column": column}, mode)
 
 
 def test_none_comparison_fix_carries_full_content_and_hash(tmp_path):
@@ -107,3 +107,19 @@ def test_unused_import_fix_rechecks_current_file(tmp_path):
     assert fix(tmp_path, 'import os\nkey = os.environ.get("KEY")\n', "F401", 1) is None
     assert fix(tmp_path, "import numpy as np\nx = np.zeros(1)\n", "F401", 1) is None
     assert fix(tmp_path, "import numpy as np\nnumpy = 1\n", "F401", 1)["newContent"] == "numpy = 1\n"
+
+
+def test_mutable_default_fix(tmp_path):
+    src = 'def add(item, items=[]):\n    """Add."""\n    items.append(item)\n    return items\n'
+    out = fix(tmp_path, src, "B006", 1, mode="guided-refactor", column=21)
+    assert out["newContent"] == (
+        'def add(item, items=None):\n    """Add."""\n    if items is None:\n        items = []\n'
+        '    items.append(item)\n    return items\n'
+    )
+    kw = fix(tmp_path, "def f(*, opts={}):\n    return opts\n", "B006", 1, mode="guided-refactor", column=15)
+    assert kw["newContent"] == "def f(*, opts=None):\n    if opts is None:\n        opts = {}\n    return opts\n"
+    # Never auto-applied; annotated, complex and one-line functions are left to a human
+    assert fix(tmp_path, src, "B006", 1, mode="safe-fix", column=21) is None
+    assert fix(tmp_path, "def f(x: list = []):\n    return x\n", "B006", 1, mode="guided-refactor", column=17) is None
+    assert fix(tmp_path, "def f(x=[1, 2]):\n    return x\n", "B006", 1, mode="guided-refactor", column=9) is None
+    assert fix(tmp_path, "def f(x=[]): return x\n", "B006", 1, mode="guided-refactor", column=9) is None

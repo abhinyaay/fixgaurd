@@ -23,7 +23,8 @@ import { applyPatches, baseDirFor, createSnapshot, revertToSnapshot, StalePatchE
 import { DecisionEngine } from '../decision/decision';
 import { Finding, Patch, PythonBridge, ToolStatus, getPythonBridge } from '../bridge/bridge';
 import { logger } from '../logging/logger';
-import { loadConfig } from '../config/config';
+import { CustomRule, loadConfig } from '../config/config';
+import { runCustomRules } from './custom-rules';
 import { Severity, meetsThreshold } from './severity';
 import {
     countBySeverity,
@@ -35,7 +36,7 @@ import {
     sortFindings
 } from './findings';
 import { RejectedPatch, RunRecord, saveRun } from './run-store';
-import { TestResult, detectTestFramework, runTests } from '../testing/test-runner';
+import { TestResult, detectTestFrameworks, runTestSuites } from '../testing/test-runner';
 import { ReportFormat, renderReport, reportExtension } from '../reporting/reporter';
 import { askPatch, colorizeDiff, isInteractive } from '../cli/prompt';
 import { changedFiles } from './git';
@@ -107,7 +108,8 @@ export async function analyzeTarget(
     bridge: PythonBridge,
     targetPath: string,
     languages: string[],
-    ignore: string[]
+    ignore: string[],
+    custom?: { baseDir: string; rules: CustomRule[] }
 ): Promise<AnalysisOutput> {
     const findings: Finding[] = [];
     const warnings: string[] = [];
@@ -116,9 +118,9 @@ export async function analyzeTarget(
     const families = new Set<string>();
     for (const lang of languages) {
         if (lang === 'javascript' || lang === 'typescript') families.add('javascript');
-        else if (lang === 'python') families.add('python');
+        else if (lang === 'python' || lang === 'go' || lang === 'shell') families.add(lang);
     }
-    const unsupported = languages.filter(l => !['javascript', 'typescript', 'python'].includes(l));
+    const unsupported = languages.filter(l => !['javascript', 'typescript', 'python', 'go', 'shell'].includes(l));
     if (unsupported.length) {
         warnings.push(`No linters for ${unsupported.join(', ')} yet - only secret detection runs for those files`);
     }
@@ -140,6 +142,16 @@ export async function analyzeTarget(
     }
     collect('Secret detection', await bridge.analyze({ file: targetPath, language: 'any', analyzerType: 'secrets', ignore }));
     collect('Dockerfile / compose checks', await bridge.analyze({ file: targetPath, language: 'any', analyzerType: 'infra', ignore }));
+
+    if (custom && custom.rules.length) {
+        try {
+            const customFindings = runCustomRules(targetPath, custom.baseDir, custom.rules, ignore);
+            findings.push(...customFindings);
+            if (customFindings.length) toolsUsed.add('fixguard-custom');
+        } catch (error) {
+            warnings.push(`Custom rules failed: ${error instanceof Error ? error.message : error}`);
+        }
+    }
 
     const hardening = await bridge.analyzeSecurityHardening(targetPath, ignore);
     collect('Security hardening', {
@@ -200,7 +212,8 @@ export async function runScan(
     let changedScope: RunRecord['changedScope'];
     let verification: RunRecord['verification'];
     let baselineTests: TestResult | undefined;
-    const testFramework = detectTestFramework(baseDir);
+    const testFrameworks = detectTestFrameworks(baseDir);
+    const testFramework = testFrameworks.length ? testFrameworks.join('+') : 'unknown';
 
     const spinner: Ora = ora({ isSilent: quiet, stream: process.stderr });
 
@@ -241,9 +254,15 @@ export async function runScan(
         if (families.includes('python') && !tools.bandit) {
             result.warnings.push('Bandit not installed - using FixGuard built-in Python security rules (pip install bandit for more)');
         }
+        if (families.includes('shell') && !tools.shellcheck) {
+            result.warnings.push('ShellCheck not installed - using FixGuard built-in shell rules');
+        }
+        if (families.includes('go') && !tools.go) {
+            result.warnings.push('Go not installed - skipping go vet, built-in Go security rules still run');
+        }
 
         spinner.start('Running static analysis, security scan and hardening review...');
-        const analysis = await analyzeTarget(bridge, absoluteTarget, families, config.ignore);
+        const analysis = await analyzeTarget(bridge, absoluteTarget, families, config.ignore, { baseDir, rules: config.customRules });
         result.warnings.push(...analysis.warnings);
         toolsUsed = analysis.toolsUsed;
 
@@ -302,10 +321,14 @@ export async function runScan(
                 if (baselineTests || !runTestsEnabled || testFramework === 'unknown') return;
                 const wasSpinning = spinner.isSpinning;
                 spinner.start('Running tests before applying fixes (baseline)...');
-                baselineTests = await runTests(baseDir, testFramework);
-                spinner.info(baselineTests.total === 0 && baselineTests.passed
-                    ? 'Baseline tests: the test command succeeded but reported no test counts'
-                    : `Baseline tests: ${baselineTests.passed_count} passed, ${baselineTests.failed} failed`);
+                baselineTests = await runTestSuites(baseDir, testFrameworks);
+                const describe = (r: TestResult) => r.total === 0 && r.passed
+                    ? 'succeeded but reported no test counts'
+                    : `${r.passed_count} passed, ${r.failed} failed`;
+                const suites = baselineTests.suites || [];
+                spinner.info('Baseline tests: ' + (suites.length > 1
+                    ? suites.map(s => `${s.framework} ${describe(s.result)}`).join('; ')
+                    : describe(baselineTests)));
                 if (wasSpinning) spinner.start('Generating fixes...');
             };
 
@@ -384,7 +407,7 @@ export async function runScan(
             const baselineFindings = result.findings;
             const check = await decision.verifyAll(baseDir, {
                 analyze: async () => {
-                    const again = await analyzeTarget(bridge, absoluteTarget, result.environment.languages, config.ignore);
+                    const again = await analyzeTarget(bridge, absoluteTarget, result.environment.languages, config.ignore, { baseDir, rules: config.customRules });
                     return filterFindings(dedupeFindings(again.findings), {
                         baseDir, ignore: config.ignore, disabledRules: config.disabledRules
                     }).kept;

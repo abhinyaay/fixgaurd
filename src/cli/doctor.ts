@@ -59,6 +59,9 @@ export async function runDoctor(targetPath = '.'): Promise<boolean> {
     checks.push({ name: 'ESLint', ok: !!tools?.eslint, detail: tools?.eslint ? 'found' : 'not found - built-in JS rules are used', hint: 'npm install -D eslint' });
     checks.push({ name: 'Ruff', ok: !!tools?.ruff, detail: tools?.ruff ? 'found' : 'not found - built-in Python rules are used', hint: 'pip install ruff' });
     checks.push({ name: 'Bandit', ok: !!tools?.bandit, detail: tools?.bandit ? 'found' : 'not found - built-in Python security rules are used', hint: 'pip install bandit' });
+    checks.push({ name: 'pip-audit', ok: !!tools?.pip_audit, detail: tools?.pip_audit ? 'found - pinned requirements are checked for known vulnerabilities' : 'not found - Python dependencies are not audited', hint: 'pip install pip-audit' });
+    checks.push({ name: 'Go (go vet)', ok: !!tools?.go, detail: tools?.go ? 'found' : 'not found - only built-in Go security rules run', hint: 'https://go.dev/dl/' });
+    checks.push({ name: 'ShellCheck', ok: !!tools?.shellcheck, detail: tools?.shellcheck ? 'found' : 'not found - built-in shell rules are used', hint: 'brew install shellcheck / apt install shellcheck' });
     checks.push({ name: 'npm audit', ok: !!tools?.npm, detail: tools?.npm ? 'available' : 'npm not found', hint: 'Comes with Node.js' });
 
     // AI providers (only needed for `heal`)

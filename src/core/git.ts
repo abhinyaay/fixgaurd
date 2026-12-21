@@ -38,7 +38,10 @@ export function changedFiles(dir: string, options: ChangedFilesOptions = {}): st
     if (!root) throw new Error('--changed needs a git repository');
 
     const files = new Set<string>();
-    const add = (list: string[]) => list.forEach(f => files.add(path.resolve(root, f)));
+    // FixGuard's own runtime files are never part of the change
+    const add = (list: string[]) => list
+        .filter(f => !f.split('/').includes('.fixguard'))
+        .forEach(f => files.add(path.resolve(root, f)));
     const hasHead = git(root, ['rev-parse', '--verify', '--quiet', 'HEAD']) !== null;
 
     if (options.staged) {

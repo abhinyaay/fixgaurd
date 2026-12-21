@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.4.0
+
+### Added
+- **GitHub Action** (`uses: abhinyaay/fixgaurd@…`): scans pull requests (only the files they change by default), writes the job summary, posts one summary comment and keeps it updated, optionally uploads SARIF, and fails on new problems. Outputs `exit-code`, `findings`, `sarif-file`. CI runs the action against this repository.
+- **Custom rules** in the config file (`customRules`): project-specific regex checks with id, message, severity, file globs, flags, category, CWE/OWASP. Validated when the config loads; listed by `fixguard rules`.
+- **Every test suite is verified.** Projects with, say, both `node --test` and pytest run both, and each suite is compared with its own baseline. Before, only the first suite ran, so a fix that broke the other one was kept.
+- **Kubernetes checks**: privileged containers, privilege escalation, running as root, host network/PID/IPC, `hostPath` volumes, dangerous capabilities, unpinned images, workloads without resource limits.
+- **Terraform checks**: public buckets, disabled public access blocks, public databases, ingress from `0.0.0.0/0` (an error for SSH, RDP and database ports), unencrypted storage, disabled logging.
+- **Go**: `go vet` when Go is installed (offline, `GOPROXY=off`), plus built-in security rules (SQL built from strings, `InsecureSkipVerify`, `sh -c`, weak hashes, servers without timeouts).
+- **Shell scripts**: ShellCheck when installed, otherwise built-in rules (`rm -rf "$VAR"`, unquoted tests, no `set -e`, backticks) and security rules (`curl | sh`, `eval`, `chmod 777`, `curl -k`).
+- **Python dependency audit** with `pip-audit` when installed: pinned lines of `requirements*.txt` are checked for known vulnerabilities, without installing anything.
+- **Fix for mutable default arguments** (`B006`, guided-refactor): `items=[]` → `items=None` plus `if items is None: items = []`.
+- `summary` report format (short markdown for pull request comments and job summaries).
+- `fixguard doctor` reports pip-audit, Go and ShellCheck.
+
+### Fixed
+- `--changed` counted FixGuard's own `.fixguard/` files as changed files.
+
 ## 0.3.0
 
 ### Added

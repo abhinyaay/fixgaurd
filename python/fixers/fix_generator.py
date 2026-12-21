@@ -17,6 +17,7 @@ Rules:
 
 from __future__ import annotations
 
+import ast
 import os
 import re
 import sys
@@ -82,6 +83,8 @@ FIX_TEMPLATES = {
     "B501": {"description": "Re-enable TLS certificate verification", "confidence": 0.8, "fix_type": "enable_tls_verify"},
     "tls-verification-disabled": {"description": "Re-enable TLS certificate verification", "confidence": 0.8, "fix_type": "enable_tls_verify"},
     "B201": {"description": "Read debug mode from the FLASK_DEBUG environment variable", "confidence": 0.7, "fix_type": "debug_from_env"},
+    # Callers that relied on the shared list/dict would see a change
+    "B006": {"description": "Default to None and create the value inside the function", "confidence": 0.8, "fix_type": "mutable_default"},
 }
 
 
@@ -117,7 +120,7 @@ def _is_standalone_statement(line: str) -> bool:
     return True
 
 
-def _apply_fix(lines: list[str], idx: int, fix_type: str, file: str) -> list[str] | None:
+def _apply_fix(lines: list[str], idx: int, fix_type: str, file: str, column: int = 0) -> list[str] | None:
     """Return the new list of lines, or None if the fix cannot be applied safely."""
     line = lines[idx]
     eol = _line_ending(line)
@@ -193,6 +196,8 @@ def _apply_fix(lines: list[str], idx: int, fix_type: str, file: str) -> list[str
         replaced = re.sub(r"\bverify\s*=\s*False\b", "verify=True", body)
         replaced = re.sub(r"\brejectUnauthorized\s*:\s*false\b", "rejectUnauthorized: true", replaced)
         new[idx] = replaced + eol
+    elif fix_type == "mutable_default":
+        return _fix_mutable_default(lines, idx, column)
     elif fix_type == "debug_from_env":
         if not file.endswith(".py") or not _imports_os(lines):
             return None
@@ -201,6 +206,56 @@ def _apply_fix(lines: list[str], idx: int, fix_type: str, file: str) -> list[str
         return None
 
     return new if new != lines else None
+
+
+SIMPLE_MUTABLE_DEFAULTS = {"[]", "{}", "set()", "list()", "dict()"}
+
+
+def _fix_mutable_default(lines: list[str], idx: int, column: int) -> list[str] | None:
+    """def f(items=[]):  ->  def f(items=None):\n    if items is None:\n        items = []"""
+    source = "".join(lines)
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return None
+    for func in ast.walk(tree):
+        if not isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        args = func.args
+        positional = args.posonlyargs + args.args
+        pairs = list(zip(positional[len(positional) - len(args.defaults):], args.defaults))
+        pairs += [(a, d) for a, d in zip(args.kwonlyargs, args.kw_defaults) if d is not None]
+        for arg, default in pairs:
+            if default.lineno != idx + 1 or (column and default.col_offset != column - 1):
+                continue
+            segment = ast.get_source_segment(source, default)
+            if segment not in SIMPLE_MUTABLE_DEFAULTS or arg.annotation is not None:
+                return None  # annotated or complex defaults need a human
+            body = func.body
+            first = body[0]
+            if isinstance(first, ast.Expr) and isinstance(getattr(first, "value", None), ast.Constant) \
+                    and isinstance(first.value.value, str):
+                if len(body) == 1:
+                    return None
+                first = body[1]
+            if first.lineno <= func.body[0].lineno and first.lineno == func.lineno:
+                return None  # one-line function
+            if first.lineno - 1 <= idx or first.col_offset == 0:
+                return None
+            line = lines[idx]
+            pattern = re.compile(r"\b" + re.escape(arg.arg) + r"(\s*=\s*)" + re.escape(segment))
+            if len(pattern.findall(line)) != 1:
+                return None
+            eol = _line_ending(line) or "\n"
+            target_line = lines[first.lineno - 1]
+            indent = target_line[: len(target_line) - len(target_line.lstrip())]
+            step = "\t" if indent.startswith("\t") else "    "
+            new = list(lines)
+            new[idx] = pattern.sub(lambda m: arg.arg + m.group(1) + "None", line, count=1)
+            insertion = [f"{indent}if {arg.arg} is None:{eol}", f"{indent}{step}{arg.arg} = {segment}{eol}"]
+            new[first.lineno - 1:first.lineno - 1] = insertion
+            return new
+    return None
 
 
 def _imports_os(lines: list[str]) -> bool:
@@ -236,7 +291,7 @@ def generate_fix(file: str, finding: dict, mode: str) -> dict | None:
     if line_num <= 0 or line_num > len(lines):
         return None
 
-    updated = _apply_fix(lines, line_num - 1, template["fix_type"], file)
+    updated = _apply_fix(lines, line_num - 1, template["fix_type"], file, int(finding.get("column", 0) or 0))
     if updated is None:
         return None
 

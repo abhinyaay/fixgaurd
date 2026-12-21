@@ -24,6 +24,8 @@ export interface TestResult {
     duration: number;
     /** Raw output tail, useful when parsing fails */
     output?: string;
+    /** Per-suite results when a project has several test suites */
+    suites?: Array<{ framework: TestFramework; result: TestResult }>;
 }
 
 export interface TestFailure {
@@ -60,13 +62,25 @@ export function hasNpmTestScript(targetPath: string): boolean {
  * Detect the test framework in a project
  */
 export function detectTestFramework(targetPath: string): TestFramework {
+    return detectTestFrameworks(targetPath)[0] || 'unknown';
+}
+
+/**
+ * Every test suite in a project, in a stable order (JavaScript, Python, Go).
+ * A repository with both a Jest and a pytest suite gets both verified.
+ */
+export function detectTestFrameworks(targetPath: string): TestFramework[] {
+    const found: TestFramework[] = [];
     const pkg = readPackageJson(targetPath);
 
     if (pkg) {
         const deps = { ...pkg.dependencies, ...pkg.devDependencies };
-        if (deps['jest'] || deps['@jest/core'] || deps['ts-jest']) return 'jest';
-        if (deps['vitest']) return 'vitest';
-        if (deps['mocha']) return 'mocha';
+        if (deps['jest'] || deps['@jest/core'] || deps['ts-jest']) found.push('jest');
+        else if (deps['vitest']) found.push('vitest');
+        else if (deps['mocha']) found.push('mocha');
+        else if (hasNpmTestScript(targetPath)) {
+            found.push(/\bnode\b[^&|;]*--test\b/.test(String(pkg.scripts?.test)) ? 'nodetest' : 'npm');
+        }
     }
 
     // Python projects
@@ -74,19 +88,16 @@ export function detectTestFramework(targetPath: string): TestFramework {
         fs.existsSync(path.join(targetPath, 'conftest.py')) ||
         fs.existsSync(path.join(targetPath, 'tests')) && hasPythonTests(path.join(targetPath, 'tests')) ||
         pyprojectMentionsPytest(targetPath)) {
-        return 'pytest';
+        // An npm script that already runs pytest would run it twice
+        if (!/pytest/.test(String(pkg?.scripts?.test || ''))) found.push('pytest');
     }
 
     // Go projects
     if (fs.existsSync(path.join(targetPath, 'go.mod'))) {
-        return 'gotest';
+        found.push('gotest');
     }
 
-    if (pkg && hasNpmTestScript(targetPath)) {
-        return /\bnode\b[^&|;]*--test\b/.test(String(pkg.scripts?.test)) ? 'nodetest' : 'npm';
-    }
-
-    return 'unknown';
+    return found;
 }
 
 function hasPythonTests(dir: string): boolean {
@@ -120,6 +131,31 @@ export function getTestCommand(framework: TestFramework, python = process.env.FI
         default:
             return { command: 'npm', args: ['test', '--silent'] };
     }
+}
+
+/**
+ * Run several test suites and combine them. Counts are summed; the combined
+ * run passes only if every suite passes. `suites` keeps each result so
+ * verification can compare suite by suite.
+ */
+export async function runTestSuites(targetPath: string, frameworks: TestFramework[], timeoutMs = DEFAULT_TEST_TIMEOUT_MS): Promise<TestResult> {
+    if (frameworks.length === 1) {
+        const single = await runTests(targetPath, frameworks[0], timeoutMs);
+        return { ...single, suites: [{ framework: frameworks[0], result: single }] };
+    }
+    const combined: TestResult = { passed: true, total: 0, passed_count: 0, failed: 0, skipped: 0, failures: [], duration: 0, suites: [] };
+    for (const framework of frameworks) {
+        const result = await runTests(targetPath, framework, timeoutMs);
+        combined.passed = combined.passed && result.passed;
+        combined.total += result.total;
+        combined.passed_count += result.passed_count;
+        combined.failed += result.failed;
+        combined.skipped += result.skipped;
+        combined.duration += result.duration;
+        combined.failures.push(...result.failures.map(f => ({ ...f, testName: `[${framework}] ${f.testName}` })));
+        combined.suites!.push({ framework, result });
+    }
+    return combined;
 }
 
 /**

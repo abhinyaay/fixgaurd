@@ -128,7 +128,7 @@ fixguard scan . --ci --format sarif > fixguard.sarif
 | `--mode <mode>` | observe, safe-fix, guided-refactor, ci | observe |
 | `--ci` | CI mode: strict, non-interactive | off |
 | `--config <path>` | Configuration file | auto-detected |
-| `--format <fmt>` | Also write a report: markdown, html, json, sarif | - |
+| `--format <fmt>` | Also write a report: markdown, html, json, sarif, summary | - |
 | `--output <file>` | Report destination | stdout |
 | `--fail-on <sev>` | Exit 1 when a finding reaches info/warning/error/critical (`none` to disable) | `error` in ci, otherwise `none` |
 | `-y, --yes` | guided-refactor: apply every approved proposal without asking | off |
@@ -276,9 +276,13 @@ fixguard rules                 # what can be fixed and in which mode
 | Language | Static Analysis | Security Scan | Fix Templates |
 |----------|-----------------|---------------|---------------|
 | TypeScript / JavaScript | ESLint, or built-in rules (incl. unused variables, missing semicolons) | `npm audit`, built-in rules, secrets, hardening | ✅ |
-| Python | Ruff, or built-in rules (incl. unused imports); mutable default arguments always | Bandit or built-in rules, secrets, hardening | ✅ |
-| Dockerfile / docker-compose | – | Built-in infrastructure checks | – |
-| Go, Rust, Java, Ruby, PHP, Terraform, config files | – | Secret detection | – |
+| Python | Ruff, or built-in rules (incl. unused imports); mutable default arguments always | Bandit or built-in rules, `pip-audit` on pinned `requirements*.txt`, secrets, hardening | ✅ |
+| Go | `go vet` (when Go is installed; never downloads modules) | Built-in rules: SQL built from strings, `InsecureSkipVerify`, `sh -c`, weak hashes, servers without timeouts | – |
+| Shell (`.sh`, `.bash`) | ShellCheck, or built-in rules (`rm -rf "$VAR"`, unquoted tests, no `set -e`) | `curl \| sh`, `eval`, `chmod 777`, `curl -k` | – |
+| Dockerfile / docker-compose | – | Unpinned images, root, `curl \| sh`, secrets in `ENV`/`ARG`, `ADD` from URLs, privileged, Docker socket | – |
+| Kubernetes manifests | – | Privileged, privilege escalation, root, host network/PID/IPC, `hostPath`, added capabilities, unpinned images, no resource limits | – |
+| Terraform (`.tf`) | – | Public buckets, public access block off, public databases, ingress from `0.0.0.0/0` (error for SSH/RDP/database ports), unencrypted storage, logging off | – |
+| Rust, Java, Ruby, PHP, config files | – | Secret detection | – |
 
 Built-in security rules include: `eval`/`new Function`, command injection, reflected XSS (`res.send(... req.query ...)`), `innerHTML`, SQL built from strings, pickle, `yaml.load`, `shell=True`, disabled TLS verification, weak hashes, Flask `debug=True`, binding to `0.0.0.0`, and `.env` files with secrets that git does not ignore.
 
@@ -313,6 +317,7 @@ Built-in security rules include: `eval`/`new Function`, command injection, refle
 - `B506` - `yaml.load` → `yaml.safe_load`
 - `B501` / `tls-verification-disabled` - Re-enable TLS certificate verification
 - `B201` - Read Flask debug mode from `FLASK_DEBUG` instead of hardcoding `debug=True`
+- `B006` - `def f(items=[])` → `items=None` plus `if items is None: items = []` (simple `[]`, `{}`, `set()` defaults on unannotated parameters)
 
 ---
 
@@ -415,6 +420,45 @@ FixGuard reads the first of `.fixguardrc.json`, `.fixguardrc`, `fixguard.config.
 
 `node_modules`, `.git`, `dist`, `build`, virtualenvs, caches and `.fixguard` are always skipped.
 
+### Custom Rules
+
+```json
+{
+  "customRules": [
+    {
+      "id": "no-prod-url",
+      "pattern": "api\\.mycompany\\.com",
+      "message": "Use the API_URL setting instead of the production URL",
+      "severity": "error",
+      "files": ["src/**", "config/*.json"],
+      "flags": "i"
+    },
+    {
+      "id": "no-token-in-localstorage",
+      "pattern": "localStorage\\.setItem\\(['\"]token",
+      "message": "Tokens in localStorage can be read by any script on the page",
+      "severity": "warning",
+      "category": "security",
+      "cwe": "CWE-922",
+      "recommendation": "Use an httpOnly cookie"
+    }
+  ]
+}
+```
+
+| Field | Required | Notes |
+|-------|----------|-------|
+| `id` | ✅ | Shown in findings; works in `disabledRules` and `fixguard-ignore: <id>` |
+| `pattern` | ✅ | JavaScript regular expression, tested against each line |
+| `message` | ✅ | |
+| `severity` | | `info`, `warning` (default), `error`, `critical` |
+| `files` | | Globs relative to the scanned directory (default: every text file) |
+| `flags` | | `i` (ignore case) and/or `u` |
+| `category` | | `custom` (default) or `security` |
+| `recommendation`, `cwe`, `owasp` | | Shown in reports and SARIF |
+
+An invalid pattern stops the scan with an error naming the rule. `fixguard rules` lists your custom rules.
+
 ### Inline Suppression
 
 ```js
@@ -454,7 +498,43 @@ your-project/
 
 ## CI/CD Integration
 
-### GitHub Actions (with code scanning)
+### GitHub Action
+
+```yaml
+name: FixGuard
+on: [pull_request]
+permissions:
+  contents: read
+  pull-requests: write       # summary comment
+  security-events: write     # only with upload-sarif
+jobs:
+  fixguard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: abhinyaay/fixgaurd@main   # pin to a release tag once one is published
+        id: fixguard
+        with:
+          path: .
+          fail-on: error
+          changed: auto            # PRs: files the PR changes; "false" = everything; or a ref
+          comment: 'true'
+          upload-sarif: 'true'
+```
+
+| Input | Default | |
+|-------|---------|--|
+| `path` | `.` | Directory to scan |
+| `fail-on` | `error` | Fail at this severity (`none` never fails) |
+| `changed` | `auto` | `auto`: on pull requests only the changed files (the history is fetched as needed); `false`: everything; or a git ref |
+| `comment` | `true` | Post one summary comment and update it on later pushes. It is only created when there are findings, and turns green when they are fixed |
+| `sarif-file` | `fixguard.sarif` | |
+| `upload-sarif` | `false` | Upload to GitHub code scanning |
+| `token` | `github.token` | Used for the comment |
+
+Outputs: `exit-code` (0, 1, 2), `findings`, `sarif-file`. The summary also goes to the job's summary page. Comments on pull requests from forks are skipped with a warning when the token cannot write.
+
+### GitHub Actions without the action (with code scanning)
 
 ```yaml
 name: FixGuard Scan
@@ -503,6 +583,14 @@ fixguard:
     when: always
     paths:
       - fixguard-report.md
+```
+
+### Pull request comments in other CI systems
+
+`--format summary` writes a short markdown summary (counts, scope and the most severe findings with `file:line`) meant for merge request notes or job summaries:
+
+```bash
+fixguard scan . --ci --changed origin/main --format summary --output fixguard-summary.md
 ```
 
 ### Exit Codes

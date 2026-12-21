@@ -75,6 +75,9 @@ export interface ToolStatus {
     bandit: boolean;
     npm: boolean;
     git: boolean;
+    go?: boolean;
+    shellcheck?: boolean;
+    pip_audit?: boolean;
 }
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;

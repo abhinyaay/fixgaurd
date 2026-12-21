@@ -22,12 +22,32 @@ export interface FixGuardConfig {
     python: string;
     /** Run the project's test suite to verify applied fixes */
     runTests: boolean;
+    /** Project-specific regex rules */
+    customRules: CustomRule[];
     /** Default AI settings for `heal` */
     ai: {
         provider?: string;
         model?: string;
         baseUrl?: string;
     };
+}
+
+export interface CustomRule {
+    /** Rule id shown in findings and usable in disabledRules / fixguard-ignore */
+    id: string;
+    /** Regular expression tested against each line */
+    pattern: string;
+    message: string;
+    severity: Severity;
+    /** Globs (relative to the scanned directory) the rule applies to; default: every file */
+    files?: string[];
+    /** Regex flags: any of "i", "u" */
+    flags?: string;
+    /** "custom" (default) or "security" (counts as a security finding) */
+    category?: 'custom' | 'security';
+    recommendation?: string;
+    cwe?: string;
+    owasp?: string;
 }
 
 export const CONFIG_FILENAMES = [
@@ -44,6 +64,7 @@ export const DEFAULT_CONFIG: FixGuardConfig = {
     failOn: 'error',
     python: process.env.FIXGUARD_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
     runTests: true,
+    customRules: [],
     ai: {}
 };
 
@@ -57,7 +78,7 @@ export function findConfigFile(baseDir: string): string | null {
 
 export function loadConfig(baseDir: string, explicitPath?: string): { config: FixGuardConfig; source: string | null } {
     const source = explicitPath ? path.resolve(explicitPath) : findConfigFile(baseDir);
-    if (!source) return { config: { ...DEFAULT_CONFIG, ai: {} }, source: null };
+    if (!source) return { config: { ...DEFAULT_CONFIG, customRules: [], ai: {} }, source: null };
     if (!fs.existsSync(source)) throw new Error(`Config file not found: ${source}`);
 
     const text = fs.readFileSync(source, 'utf-8');
@@ -71,7 +92,7 @@ export function loadConfig(baseDir: string, explicitPath?: string): { config: Fi
 }
 
 export function mergeConfig(raw: unknown): FixGuardConfig {
-    const config: FixGuardConfig = { ...DEFAULT_CONFIG, ai: {} };
+    const config: FixGuardConfig = { ...DEFAULT_CONFIG, customRules: [], ai: {} };
     if (!raw || typeof raw !== 'object') return config;
     const r = raw as Record<string, unknown>;
 
@@ -80,6 +101,7 @@ export function mergeConfig(raw: unknown): FixGuardConfig {
     if (r.failOn !== undefined) config.failOn = parseSeverity(String(r.failOn));
     if (typeof r.python === 'string' && r.python) config.python = r.python;
     if (typeof r.runTests === 'boolean') config.runTests = r.runTests;
+    if (r.customRules !== undefined) config.customRules = parseCustomRules(r.customRules);
     if (r.ai && typeof r.ai === 'object') {
         const ai = r.ai as Record<string, unknown>;
         if (typeof ai.provider === 'string') config.ai.provider = ai.provider;
@@ -87,6 +109,42 @@ export function mergeConfig(raw: unknown): FixGuardConfig {
         if (typeof ai.baseUrl === 'string') config.ai.baseUrl = ai.baseUrl;
     }
     return config;
+}
+
+const RULE_ID_RE = /^[A-Za-z][\w@/.-]*$/;
+
+export function parseCustomRules(value: unknown): CustomRule[] {
+    if (!Array.isArray(value)) throw new Error('Config field "customRules" must be an array');
+    const seen = new Set<string>();
+    return value.map((raw, index) => {
+        const where = `customRules[${index}]`;
+        if (!raw || typeof raw !== 'object') throw new Error(`${where} must be an object`);
+        const r = raw as Record<string, unknown>;
+        if (typeof r.id !== 'string' || !RULE_ID_RE.test(r.id)) {
+            throw new Error(`${where}.id must be a name like "no-prod-url" (letters, digits, - _ . / @)`);
+        }
+        if (seen.has(r.id)) throw new Error(`${where}.id "${r.id}" is used twice`);
+        seen.add(r.id);
+        if (typeof r.pattern !== 'string' || !r.pattern) throw new Error(`${where}.pattern must be a regular expression string`);
+        if (typeof r.message !== 'string' || !r.message) throw new Error(`${where}.message is required`);
+        const flags = r.flags === undefined ? '' : String(r.flags);
+        if (!/^[iu]*$/.test(flags)) throw new Error(`${where}.flags may only contain "i" and "u"`);
+        try {
+            new RegExp(r.pattern, flags);
+        } catch (error) {
+            throw new Error(`${where}.pattern is not a valid regular expression: ${error instanceof Error ? error.message : error}`);
+        }
+        const severity = r.severity === undefined ? 'warning' : parseSeverity(String(r.severity));
+        if (severity === 'none') throw new Error(`${where}.severity must be info, warning, error or critical`);
+        const category = r.category === undefined ? 'custom' : r.category;
+        if (category !== 'custom' && category !== 'security') throw new Error(`${where}.category must be "custom" or "security"`);
+        const rule: CustomRule = { id: r.id, pattern: r.pattern, message: r.message, severity, flags, category };
+        if (r.files !== undefined) rule.files = stringArray(r.files, `${where}.files`);
+        for (const key of ['recommendation', 'cwe', 'owasp'] as const) {
+            if (typeof r[key] === 'string') rule[key] = r[key] as string;
+        }
+        return rule;
+    });
 }
 
 function stringArray(value: unknown, field: string): string[] {
@@ -102,6 +160,15 @@ export function defaultConfigFileContents(): string {
         disabledRules: [],
         failOn: 'error',
         runTests: true,
+        customRules: [
+            {
+                id: 'no-todo-fixme',
+                pattern: '\\b(TODO|FIXME)\\b',
+                message: 'Unresolved TODO/FIXME',
+                severity: 'info',
+                files: ['src/**']
+            }
+        ],
         ai: { provider: 'ollama', model: 'codellama' }
     }, null, 2) + '\n';
 }

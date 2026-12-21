@@ -18,7 +18,7 @@ import * as path from 'path';
 import { ExecutionMode, getCapabilities } from '../cli/modes';
 import { Finding, Patch } from '../bridge/bridge';
 import { logger } from '../logging/logger';
-import { TestResult, detectTestFramework, runTests } from '../testing/test-runner';
+import { TestResult, detectTestFrameworks, runTestSuites } from '../testing/test-runner';
 import { severityRank } from '../core/severity';
 
 export interface Decision {
@@ -173,27 +173,34 @@ export class DecisionEngine {
         let testsRun = 0;
         let testsPassed = 0;
         let testsSkippedReason: string | undefined;
-        const framework = detectTestFramework(targetPath);
+        const frameworks = detectTestFrameworks(targetPath);
         if (!context.runTests) {
             testsSkippedReason = 'Test run disabled in configuration';
-        } else if (framework === 'unknown') {
+        } else if (frameworks.length === 0) {
             testsSkippedReason = 'No test suite detected';
         } else {
             try {
-                const result = await runTests(targetPath, framework);
+                const result = await runTestSuites(targetPath, frameworks);
                 testsRun = result.total;
                 testsPassed = result.passed_count;
-                const baseline = context.baselineTests;
-                const notWorse = !!baseline && !baseline.passed && result.failed <= baseline.failed && result.total >= baseline.total;
-                const passed = result.passed || notWorse;
+                // Judge each suite against its own baseline: a suite may keep
+                // its pre-existing failures, but may not get worse.
+                const verdicts = (result.suites || []).map(({ framework, result: after }) => {
+                    const before = context.baselineTests?.suites?.find(s => s.framework === framework)?.result;
+                    const notWorse = !!before && !before.passed && after.failed <= before.failed && after.total >= before.total;
+                    return { framework, after, ok: after.passed || notWorse, notWorse };
+                });
+                const passed = verdicts.every(v => v.ok);
+                const label = frameworks.join(' + ');
+                const broken = verdicts.filter(v => !v.ok);
                 checks.push({
                     name: 'tests',
                     passed,
                     details: result.passed
-                        ? `${testsPassed}/${testsRun} tests passed (${framework})`
-                        : notWorse
+                        ? `${testsPassed}/${testsRun} tests passed (${label})`
+                        : passed
                             ? `${result.failed} test(s) failing, same as before the fixes`
-                            : `${result.failed} test(s) failing after fixes (${framework})`
+                            : broken.map(v => `${v.after.failed} test(s) failing after fixes (${v.framework})`).join('; ')
                 });
             } catch (error) {
                 checks.push({ name: 'tests', passed: false, details: `Test execution failed: ${error}` });
