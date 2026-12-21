@@ -13,7 +13,10 @@
 - **Python dependency audit** with `pip-audit` when installed: pinned lines of `requirements*.txt` are checked for known vulnerabilities, without installing anything.
 - **Fix for mutable default arguments** (`B006`, guided-refactor): `items=[]` → `items=None` plus `if items is None: items = []`.
 - `summary` report format (short markdown for pull request comments and job summaries).
-- `fixguard doctor` reports pip-audit, Go and ShellCheck.
+- **Semgrep** when installed: one run over the whole project (metrics off) adds rules for Java, Ruby, PHP, C#, Rust, Kotlin, GitHub Actions and more. Uses the project's `.semgrep.yml` / `.semgrep/`, else `p/default`; configurable with `semgrep.config`. Low-confidence rules are hidden by default (`semgrep.minConfidence`), and findings that repeat another tool's (same line and CWE) are dropped.
+- **OSV-Scanner** when installed: checks every lockfile it understands (npm, PyPI, Go, Cargo, Maven, RubyGems, Composer, NuGet, ...) against the OSV database, including indirect dependencies, and reports the version that fixes each package. It replaces `npm audit` and `pip-audit` when it runs.
+- `semgrep` and `osvScanner` config options (`"auto"`, `true`, `false`).
+- `fixguard doctor` reports pip-audit, Go, ShellCheck, Semgrep and OSV-Scanner.
 
 ### Fixed
 - `--changed` counted FixGuard's own `.fixguard/` files as changed files.

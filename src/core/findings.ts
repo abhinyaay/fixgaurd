@@ -32,6 +32,21 @@ export function dedupeFindings(findings: Finding[]): Finding[] {
     return result;
 }
 
+function cweId(f: Finding): string {
+    return (String(f.cwe || '').match(/CWE-\d+/) || [''])[0];
+}
+
+/**
+ * Semgrep often repeats what a built-in rule, Bandit or ESLint already reported.
+ * Drop its finding when another tool reports the same CWE on the same line.
+ */
+export function dropSemgrepOverlaps(findings: Finding[]): Finding[] {
+    const others = new Set(findings
+        .filter(f => f.tool !== 'semgrep' && cweId(f))
+        .map(f => `${f.file}|${f.line}|${cweId(f)}`));
+    return findings.filter(f => f.tool !== 'semgrep' || !cweId(f) || !others.has(`${f.file}|${f.line}|${cweId(f)}`));
+}
+
 const SUPPRESS_RE = /fixguard-ignore(-next-line)?(?:\s*:\s*([\w@/.,\s-]+))?/;
 
 /**

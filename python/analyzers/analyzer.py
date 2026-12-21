@@ -21,7 +21,9 @@ from dataclasses import asdict, dataclass
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from common import (  # noqa: E402
+    DEFAULT_EXCLUDED_DIRS,
     git_ignored,
+    is_ignored,
     iter_files,
     local_node_bin,
     read_lines,
@@ -70,33 +72,45 @@ def tool_status(target: str = ".") -> dict:
         "go": tool_available("go"),
         "shellcheck": tool_available("shellcheck"),
         "pip_audit": tool_available("pip-audit"),
+        "semgrep": tool_available("semgrep"),
+        "osv_scanner": tool_available("osv-scanner"),
         "git": tool_available("git"),
     }
 
 
-def analyze(file: str, language: str, analyzerType: str, ignore: list | None = None) -> list[dict]:
+def analyze(file: str, language: str, analyzerType: str, ignore: list | None = None,
+            options: dict | None = None) -> list[dict]:
     """
     Run analysis on a file or directory
 
     Args:
         file: Path to analyze
         language: Programming language (typescript, javascript, python, ...)
-        analyzerType: 'static', 'security', 'secrets' or 'infra'
-            (the last two are language-independent)
+        analyzerType: 'static', 'security', 'secrets', 'infra', 'semgrep' or
+            'dependencies' (the last four are language-independent)
         ignore: optional glob patterns to skip
+        options: 'semgrepConfigs' (list) and 'semgrepMinConfidence' ("low",
+            "medium", "high") for semgrep; 'skipDependencyAudit' (bool) for
+            security, set when OSV-Scanner covers dependencies
 
     Returns:
         List of findings in normalized format
     """
     ignore = ignore or []
+    options = options or {}
     if analyzerType == "static":
         findings = run_static_analysis(file, language, ignore)
     elif analyzerType == "security":
-        findings = run_security_analysis(file, language, ignore)
+        findings = run_security_analysis(file, language, ignore, bool(options.get("skipDependencyAudit")))
     elif analyzerType == "secrets":
         findings = run_secret_detection(file, ignore)
     elif analyzerType == "infra":
         findings = run_infra_checks(file, ignore)
+    elif analyzerType == "semgrep":
+        findings = run_semgrep(file, ignore, options.get("semgrepConfigs") or [],
+                               str(options.get("semgrepMinConfidence") or "medium"))
+    elif analyzerType == "dependencies":
+        findings = run_osv_scanner(file, ignore)
     else:
         raise ValueError(f"Unknown analyzerType: {analyzerType}")
     return [asdict(f) for f in findings]
@@ -130,15 +144,17 @@ def run_static_analysis(file: str, language: str, ignore: list) -> list[Finding]
     return []
 
 
-def run_security_analysis(file: str, language: str, ignore: list) -> list[Finding]:
+def run_security_analysis(file: str, language: str, ignore: list, skip_dependency_audit: bool = False) -> list[Finding]:
     findings: list[Finding] = []
     if language in ("typescript", "javascript"):
-        findings.extend(run_npm_audit(file))
+        if not skip_dependency_audit:
+            findings.extend(run_npm_audit(file))
         findings.extend(run_builtin_rules(file, JS_EXTENSIONS, JS_SECURITY_RULES, ignore))
     elif language == "python":
         bandit_findings, ok = run_bandit(file)
         findings.extend(bandit_findings if ok else run_builtin_rules(file, PY_EXTENSIONS, PY_SECURITY_RULES, ignore))
-        findings.extend(run_pip_audit(file, ignore))
+        if not skip_dependency_audit:
+            findings.extend(run_pip_audit(file, ignore))
     elif language == "go":
         findings.extend(run_builtin_rules(file, GO_EXTENSIONS, GO_SECURITY_RULES, ignore))
     elif language == "shell":
@@ -1133,3 +1149,248 @@ def run_pip_audit(path: str, ignore: list | None = None) -> list[Finding]:
                 category="dependency", cwe="CWE-1395", owasp="A06:2021", tool="pip-audit",
             ))
     return findings
+
+
+# ---------------------------------------------------------------------------
+# Semgrep (many languages) and OSV-Scanner (dependencies of every ecosystem).
+# Both are optional; a failure is raised so the scan shows it as a warning.
+# ---------------------------------------------------------------------------
+
+SEMGREP_LOCAL_CONFIGS = (".semgrep.yml", ".semgrep.yaml", ".semgrep")
+SEMGREP_DEFAULT_CONFIG = "p/default"
+SEMGREP_SEVERITY = {
+    "CRITICAL": "critical", "ERROR": "error", "HIGH": "error",
+    "WARNING": "warning", "MEDIUM": "warning", "INFO": "info", "LOW": "info",
+}
+CWE_ID_RE = re.compile(r"CWE-\d+")
+OWASP_ID_RE = re.compile(r"A\d{2}:\d{4}")
+
+
+def semgrep_configs(path: str, configured: list) -> list[str]:
+    """The rule sets to run: the configured ones, else the project's own
+    .semgrep.yml / .semgrep/, else Semgrep's free default registry rules."""
+    base = _workdir(path)
+    if configured:
+        resolved = []
+        for cfg in configured:
+            local = os.path.join(base, cfg)
+            resolved.append(local if not cfg.startswith(("p/", "r/", "http://", "https://")) and os.path.exists(local) else cfg)
+        return resolved
+    local = [os.path.join(base, c) for c in SEMGREP_LOCAL_CONFIGS if os.path.exists(os.path.join(base, c))]
+    return local[:1] or [SEMGREP_DEFAULT_CONFIG]
+
+
+def _first_match(value, pattern: re.Pattern) -> str:
+    items = value if isinstance(value, list) else [value] if value else []
+    found = [m.group(0) for item in items for m in [pattern.search(str(item))] if m]
+    # OWASP: use the 2021 list like the rest of FixGuard, else the newest one given
+    preferred = [x for x in found if x.endswith(":2021")] or sorted(found, key=lambda x: x[-4:], reverse=True)
+    return preferred[0] if preferred else ""
+
+
+def _semgrep_rule_id(check_id: str) -> str:
+    """Registry ids repeat the rule name: a.b.eval-detected.eval-detected -> a.b.eval-detected"""
+    parts = check_id.split(".")
+    return ".".join(parts[:-1]) if len(parts) > 1 and parts[-1] == parts[-2] else check_id
+
+
+def _short_message(message: str, limit: int = 200) -> str:
+    """First sentence of a long Semgrep explanation."""
+    message = " ".join(message.split())
+    if len(message) <= limit:
+        return message
+    end = message.find(". ", 40)
+    return message[:end + 1] if 0 < end < limit else message[:limit - 1].rstrip() + "…"
+
+
+CONFIDENCE_LEVELS = {"low": 0, "medium": 1, "high": 2}
+
+
+def parse_semgrep_output(data: dict, base: str, ignore: list, min_confidence: str = "low") -> list[Finding]:
+    """Normalise Semgrep results. Rules labelled with a confidence below
+    ``min_confidence`` are dropped; unlabelled rules (e.g. a project's own) are kept."""
+    threshold = CONFIDENCE_LEVELS.get(min_confidence.lower(), 1)
+    findings: list[Finding] = []
+    for item in data.get("results", []):
+        extra = item.get("extra") or {}
+        metadata = extra.get("metadata") or {}
+        confidence = CONFIDENCE_LEVELS.get(str(metadata.get("confidence", "")).lower())
+        if confidence is not None and confidence < threshold:
+            continue
+        filepath = os.path.abspath(os.path.join(base, item.get("path", "")))
+        if is_ignored(filepath, base, ignore):
+            continue
+        start = item.get("start") or {}
+        message = _short_message(str(extra.get("message", "")))
+        category = "security" if str(metadata.get("category", "")).lower() == "security" or metadata.get("cwe") else "lint"
+        findings.append(Finding(
+            rule=_semgrep_rule_id(item.get("check_id", "semgrep")),
+            severity=SEMGREP_SEVERITY.get(str(extra.get("severity", "")).upper(), "warning"),
+            line=int(start.get("line") or 1), column=int(start.get("col") or 1),
+            message=message or item.get("check_id", ""), file=filepath, category=category,
+            cwe=_first_match(metadata.get("cwe"), CWE_ID_RE),
+            owasp=_first_match(metadata.get("owasp"), OWASP_ID_RE),
+            tool="semgrep",
+        ))
+    # Rule sets often flag one problem with several rules: keep the most severe
+    # finding per file, line and CWE
+    order = ["info", "warning", "error", "critical"]
+    best: dict = {}
+    for f in findings:
+        key = (f.file, f.line, f.cwe or f.rule)
+        if key not in best or order.index(f.severity) > order.index(best[key].severity):
+            best[key] = f
+    return [f for f in findings if best[(f.file, f.line, f.cwe or f.rule)] is f]
+
+
+def run_semgrep(path: str, ignore: list | None = None, configs: list | None = None,
+                min_confidence: str = "medium") -> list[Finding]:
+    """Run Semgrep (only if installed). Metrics are always off."""
+    if not tool_available("semgrep"):
+        return []
+    ignore = ignore or []
+    base = _workdir(path)
+    cmd = ["semgrep", "scan", "--json", "--quiet", "--metrics=off", "--disable-version-check", "--timeout", "30"]
+    for cfg in semgrep_configs(path, configs or []):
+        cmd += ["--config", cfg]
+    for pattern in sorted(DEFAULT_EXCLUDED_DIRS) + [p for p in ignore if p.strip()]:
+        cmd += ["--exclude", pattern]
+    cmd.append(os.path.abspath(path))
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, cwd=base, timeout=TOOL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"timed out after {TOOL_TIMEOUT}s")
+    except OSError as exc:
+        raise RuntimeError(f"could not start: {exc}")
+    try:
+        data = json.loads(result.stdout or "")
+    except json.JSONDecodeError:
+        detail = (result.stderr or result.stdout or "").strip().splitlines()
+        raise RuntimeError(f"exit {result.returncode}: {detail[-1] if detail else 'no output'}")
+    errors = [e for e in data.get("errors", []) if str(e.get("level", "error")).lower() == "error"]
+    if result.returncode not in (0, 1) and not data.get("results"):
+        first = errors[0] if errors else {}
+        raise RuntimeError(f"{first.get('message') or first.get('type') or f'exit {result.returncode}'}"
+                           .splitlines()[0][:300])
+    return parse_semgrep_output(data, base, ignore, min_confidence)
+
+
+OSV_SEVERITY_WORDS = {"CRITICAL": "critical", "HIGH": "error", "MODERATE": "warning", "MEDIUM": "warning", "LOW": "info"}
+
+
+def _cvss_severity(score: str) -> str:
+    try:
+        value = float(score)
+    except (TypeError, ValueError):
+        return ""
+    return "critical" if value >= 9 else "error" if value >= 7 else "warning" if value >= 4 else "info"
+
+
+def _version_key(version: str) -> tuple:
+    return tuple(int(n) for n in re.findall(r"\d+", version)[:4])
+
+
+def _fixed_version(package: dict, vulns: list) -> str:
+    """Smallest version that fixes every listed vulnerability, when the data says so."""
+    name, current = package.get("name", ""), package.get("version", "")
+    needed = []
+    for vuln in vulns:
+        fixes = [event["fixed"] for affected in vuln.get("affected", [])
+                 if (affected.get("package") or {}).get("name") in (name, None)
+                 for rng in affected.get("ranges", []) if rng.get("type") != "GIT"  # GIT ranges hold commit hashes
+                 for event in rng.get("events", []) if event.get("fixed")]
+        # Several ranges (e.g. 1.x and 2.x branches): use the one for the installed major version
+        same_major = [f for f in fixes if _version_key(f)[:1] == _version_key(current)[:1]]
+        candidates = [f for f in (same_major or fixes) if _version_key(f) > _version_key(current)]
+        if not candidates:
+            return ""
+        needed.append(min(candidates, key=_version_key))
+    return max(needed, key=_version_key) if needed else ""
+
+
+def _package_line(lockfile: str, name: str, version: str) -> int:
+    """Line where the package appears in its lockfile / manifest; 0 if it is not
+    listed there (an indirect dependency OSV-Scanner resolved itself)."""
+    lines = read_lines(lockfile) or []
+    # Maven packages are "group:artifact", but pom.xml / gradle files often split them
+    names = [name] + ([name.rsplit(":", 1)[1]] if ":" in name else [])
+    for candidate in names:
+        token = re.compile(r"(^|[^\w.-])" + re.escape(candidate) + r"($|[^\w.-])", re.IGNORECASE)
+        first = 0
+        for num, line in enumerate(lines, 1):
+            if token.search(line):
+                nearby = " ".join(lines[num - 1:num + 2])
+                if version and version in nearby:
+                    return num
+                first = first or num
+        if first:
+            return first
+    return 0
+
+
+def parse_osv_output(data: dict, base: str, ignore: list) -> list[Finding]:
+    findings: list[Finding] = []
+    for result in data.get("results") or []:
+        source = os.path.abspath(os.path.join(base, (result.get("source") or {}).get("path", "")))
+        rel_parts = os.path.relpath(source, base).replace(os.sep, "/").split("/")
+        if any(part in DEFAULT_EXCLUDED_DIRS for part in rel_parts[:-1]) or is_ignored(source, base, ignore):
+            continue
+        for pkg in result.get("packages") or []:
+            package = pkg.get("package") or {}
+            vulns = pkg.get("vulnerabilities") or []
+            if not vulns:
+                continue
+            ids = []
+            for vuln in vulns:
+                cves = [a for a in vuln.get("aliases") or [] if a.startswith("CVE-")]
+                ids.append(cves[0] if cves else vuln.get("id", "?"))
+            ids = list(dict.fromkeys(ids))
+            severities = [_cvss_severity(g.get("max_severity")) for g in pkg.get("groups") or []]
+            severities += [OSV_SEVERITY_WORDS.get(str((v.get("database_specific") or {}).get("severity", "")).upper(), "")
+                           for v in vulns]
+            known = [s for s in severities if s]
+            severity = max(known, key=lambda s: ["info", "warning", "error", "critical"].index(s)) if known else "error"
+            name, version = package.get("name", "?"), package.get("version", "")
+            line = _package_line(source, name, version)
+            message = (f"{name} {version} ({package.get('ecosystem', '?')}{'' if line else ', indirect dependency'}) has {len(ids)} known "
+                       f"vulnerabilit{'y' if len(ids) == 1 else 'ies'}: " + ", ".join(ids[:3]) + (" …" if len(ids) > 3 else ""))
+            summary = next((v.get("summary") for v in vulns if v.get("summary")), "")
+            if summary and len(ids) == 1:
+                message += f" - {summary}"
+            fixed = _fixed_version(package, vulns)
+            if fixed:
+                message += f" (upgrade to {fixed} or later)"
+            findings.append(Finding(
+                # One rule id per package (like npm audit), so packages that share a line stay separate
+                rule=f"osv-{re.sub(r'[^A-Za-z0-9@/._-]', '-', name)}", severity=severity, line=line or 1, column=1,
+                message=message, file=source, category="dependency", cwe="CWE-1395", owasp="A06:2021",
+                tool="osv-scanner",
+            ))
+    return findings
+
+
+def run_osv_scanner(path: str, ignore: list | None = None) -> list[Finding]:
+    """Check every lockfile / manifest OSV-Scanner understands (npm, PyPI, Go,
+    crates.io, Maven, RubyGems, Packagist, ...) against the OSV database."""
+    if not tool_available("osv-scanner"):
+        return []
+    base = _workdir(path)
+    cmd = ["osv-scanner", "--format", "json", "--recursive", os.path.abspath(path)]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, cwd=base, timeout=TOOL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"timed out after {TOOL_TIMEOUT}s")
+    except OSError as exc:
+        raise RuntimeError(f"could not start: {exc}")
+    # 0 = nothing found, 1 = vulnerabilities found, 128 = no lockfiles found
+    if result.returncode == 128:
+        return []
+    try:
+        data = json.loads(result.stdout or "")
+    except json.JSONDecodeError:
+        detail = (result.stderr or "").strip().splitlines()
+        raise RuntimeError(f"exit {result.returncode}: {detail[-1] if detail else 'no output'}")
+    if result.returncode not in (0, 1):
+        detail = (result.stderr or "").strip().splitlines()
+        raise RuntimeError(f"exit {result.returncode}: {detail[-1] if detail else 'see its output'}")
+    return parse_osv_output(data, base, ignore or [])

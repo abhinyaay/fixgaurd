@@ -11,6 +11,8 @@ A verifiable, local-first CLI for safe code evolution: find issues, fix the low-
 - 🛡️ **Security hardening review** – SQL injection, XSS (stored and reflected), command injection, unsafe deserialization, disabled TLS checks, Flask debug mode, missing input validation and rate limiting, mapped to CWE and OWASP Top 10 (2021).
 - 🐳 **Infrastructure checks** – Dockerfiles and docker-compose (unpinned images, root, `curl | sh`, secrets in `ENV`), Kubernetes manifests (privileged, host namespaces, `hostPath`, root, no resource limits) and Terraform (public buckets and databases, SSH/RDP open to the internet, unencrypted storage).
 - 📐 **Your own rules** – add project-specific regex checks in the config file, no code needed.
+- 🌐 **More languages with Semgrep** – when [Semgrep](https://semgrep.dev) is installed, its free rules cover Java, Ruby, PHP, C#, Rust, Kotlin, GitHub Actions and more (metrics always off). Duplicates of FixGuard's own findings are dropped, and low-confidence rules are hidden by default.
+- 📦 **Dependencies of every ecosystem with OSV-Scanner** – when [OSV-Scanner](https://google.github.io/osv-scanner/) is installed, every lockfile (npm, PyPI, Go, Cargo, Maven, Gradle, RubyGems, Composer, NuGet, ...) is checked against the OSV database, including indirect dependencies, with the version that fixes them. It replaces `npm audit` and `pip-audit`.
 - 🔧 **Safe auto-fix** – only high-confidence, behaviour-preserving fixes are applied automatically; everything else is proposed for review.
 - ✅ **Verified changes** – after fixing, FixGuard re-runs the analysis and every test suite in the project (Jest, Vitest, Mocha, pytest, `node --test`, `go test`, `npm test`), each compared with its own baseline. If anything got worse, every change is rolled back automatically.
 - 📌 **Baselines** – adopt FixGuard on an existing codebase: `fixguard baseline` records today's findings so scans and CI only report new ones.
@@ -24,7 +26,7 @@ A verifiable, local-first CLI for safe code evolution: find issues, fix the low-
 
 - Node.js 18+
 - Python 3.8+ (the analysis layer; no Python packages required)
-- Optional: ESLint, Ruff, Bandit, pip-audit, Go, ShellCheck for deeper analysis; Ollama for `heal`
+- Optional: ESLint, Ruff, Bandit, pip-audit, Go, ShellCheck, Semgrep, OSV-Scanner for deeper analysis; Ollama for `heal`
 
 Run `fixguard doctor` to see what is available.
 
@@ -113,9 +115,13 @@ Useful `scan` options:
   "failOn": "error",
   "runTests": true,
   "python": "python3",
+  "semgrep": { "enabled": "auto", "config": ["p/default"], "minConfidence": "medium" },
+  "osvScanner": { "enabled": "auto" },
   "ai": { "provider": "ollama", "model": "codellama" }
 }
 ```
+
+`"auto"` runs Semgrep and OSV-Scanner when they are installed; `false` never runs them; `true` also warns when they are missing.
 
 Add your own checks (each line of each matching file is tested; they work with suppression comments, baselines and `--fail-on`):
 

@@ -24,8 +24,10 @@ export interface PythonCallResult<T = unknown> {
 export interface AnalysisRequest {
     file: string;
     language: string;
-    analyzerType: 'static' | 'security' | 'secrets' | 'infra';
+    analyzerType: 'static' | 'security' | 'secrets' | 'infra' | 'semgrep' | 'dependencies';
     ignore?: string[];
+    /** semgrepConfigs (string[]) for 'semgrep'; skipDependencyAudit (boolean) for 'security' */
+    options?: Record<string, unknown>;
 }
 
 export interface TransformRequest {
@@ -78,6 +80,8 @@ export interface ToolStatus {
     go?: boolean;
     shellcheck?: boolean;
     pip_audit?: boolean;
+    semgrep?: boolean;
+    osv_scanner?: boolean;
 }
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;

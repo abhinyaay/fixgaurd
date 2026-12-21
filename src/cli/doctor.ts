@@ -62,6 +62,8 @@ export async function runDoctor(targetPath = '.'): Promise<boolean> {
     checks.push({ name: 'pip-audit', ok: !!tools?.pip_audit, detail: tools?.pip_audit ? 'found - pinned requirements are checked for known vulnerabilities' : 'not found - Python dependencies are not audited', hint: 'pip install pip-audit' });
     checks.push({ name: 'Go (go vet)', ok: !!tools?.go, detail: tools?.go ? 'found' : 'not found - only built-in Go security rules run', hint: 'https://go.dev/dl/' });
     checks.push({ name: 'ShellCheck', ok: !!tools?.shellcheck, detail: tools?.shellcheck ? 'found' : 'not found - built-in shell rules are used', hint: 'brew install shellcheck / apt install shellcheck' });
+    checks.push({ name: 'Semgrep', ok: !!tools?.semgrep, detail: tools?.semgrep ? 'found - code rules for Java, Ruby, PHP, C#, Rust and more (metrics off)' : 'not found - only FixGuard\'s own rules run', hint: 'pip install semgrep' });
+    checks.push({ name: 'OSV-Scanner', ok: !!tools?.osv_scanner, detail: tools?.osv_scanner ? 'found - lockfiles of every ecosystem are checked; replaces npm audit and pip-audit' : 'not found - npm audit and pip-audit are used for dependencies', hint: 'https://google.github.io/osv-scanner/installation/' });
     checks.push({ name: 'npm audit', ok: !!tools?.npm, detail: tools?.npm ? 'available' : 'npm not found', hint: 'Comes with Node.js' });
 
     // AI providers (only needed for `heal`)

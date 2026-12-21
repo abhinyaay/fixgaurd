@@ -24,6 +24,11 @@ export interface FixGuardConfig {
     runTests: boolean;
     /** Project-specific regex rules */
     customRules: CustomRule[];
+    /** Semgrep: "auto" runs it when installed. config: rule sets (default: the
+     *  project's .semgrep.yml or .semgrep/, else "p/default") */
+    semgrep: { enabled: ToolSwitch; config: string[]; minConfidence: Confidence };
+    /** OSV-Scanner: checks lockfiles of every ecosystem; replaces npm audit and pip-audit when it runs */
+    osvScanner: { enabled: ToolSwitch };
     /** Default AI settings for `heal` */
     ai: {
         provider?: string;
@@ -31,6 +36,12 @@ export interface FixGuardConfig {
         baseUrl?: string;
     };
 }
+
+/** Semgrep rules carry a confidence label; "low" ones are mostly false positives */
+export type Confidence = 'low' | 'medium' | 'high';
+
+/** true = required (warn when missing), false = never run, "auto" = run when installed */
+export type ToolSwitch = boolean | 'auto';
 
 export interface CustomRule {
     /** Rule id shown in findings and usable in disabledRules / fixguard-ignore */
@@ -65,8 +76,14 @@ export const DEFAULT_CONFIG: FixGuardConfig = {
     python: process.env.FIXGUARD_PYTHON || (process.platform === 'win32' ? 'python' : 'python3'),
     runTests: true,
     customRules: [],
+    semgrep: { enabled: 'auto', config: [], minConfidence: 'medium' },
+    osvScanner: { enabled: 'auto' },
     ai: {}
 };
+
+function freshDefaults(): FixGuardConfig {
+    return { ...DEFAULT_CONFIG, customRules: [], ai: {}, semgrep: { enabled: 'auto', config: [], minConfidence: 'medium' }, osvScanner: { enabled: 'auto' } };
+}
 
 export function findConfigFile(baseDir: string): string | null {
     for (const name of CONFIG_FILENAMES) {
@@ -78,7 +95,7 @@ export function findConfigFile(baseDir: string): string | null {
 
 export function loadConfig(baseDir: string, explicitPath?: string): { config: FixGuardConfig; source: string | null } {
     const source = explicitPath ? path.resolve(explicitPath) : findConfigFile(baseDir);
-    if (!source) return { config: { ...DEFAULT_CONFIG, customRules: [], ai: {} }, source: null };
+    if (!source) return { config: freshDefaults(), source: null };
     if (!fs.existsSync(source)) throw new Error(`Config file not found: ${source}`);
 
     const text = fs.readFileSync(source, 'utf-8');
@@ -92,7 +109,7 @@ export function loadConfig(baseDir: string, explicitPath?: string): { config: Fi
 }
 
 export function mergeConfig(raw: unknown): FixGuardConfig {
-    const config: FixGuardConfig = { ...DEFAULT_CONFIG, customRules: [], ai: {} };
+    const config = freshDefaults();
     if (!raw || typeof raw !== 'object') return config;
     const r = raw as Record<string, unknown>;
 
@@ -102,6 +119,21 @@ export function mergeConfig(raw: unknown): FixGuardConfig {
     if (typeof r.python === 'string' && r.python) config.python = r.python;
     if (typeof r.runTests === 'boolean') config.runTests = r.runTests;
     if (r.customRules !== undefined) config.customRules = parseCustomRules(r.customRules);
+    if (r.semgrep !== undefined) {
+        const s = typeof r.semgrep === 'object' && r.semgrep !== null ? r.semgrep as Record<string, unknown> : { enabled: r.semgrep };
+        if (s.enabled !== undefined) config.semgrep.enabled = toolSwitch(s.enabled, 'semgrep.enabled');
+        if (s.config !== undefined) config.semgrep.config = typeof s.config === 'string' ? [s.config] : stringArray(s.config, 'semgrep.config');
+        if (s.minConfidence !== undefined) {
+            if (s.minConfidence !== 'low' && s.minConfidence !== 'medium' && s.minConfidence !== 'high') {
+                throw new Error('Config field "semgrep.minConfidence" must be "low", "medium" or "high"');
+            }
+            config.semgrep.minConfidence = s.minConfidence;
+        }
+    }
+    if (r.osvScanner !== undefined) {
+        const o = typeof r.osvScanner === 'object' && r.osvScanner !== null ? r.osvScanner as Record<string, unknown> : { enabled: r.osvScanner };
+        if (o.enabled !== undefined) config.osvScanner.enabled = toolSwitch(o.enabled, 'osvScanner.enabled');
+    }
     if (r.ai && typeof r.ai === 'object') {
         const ai = r.ai as Record<string, unknown>;
         if (typeof ai.provider === 'string') config.ai.provider = ai.provider;
@@ -109,6 +141,11 @@ export function mergeConfig(raw: unknown): FixGuardConfig {
         if (typeof ai.baseUrl === 'string') config.ai.baseUrl = ai.baseUrl;
     }
     return config;
+}
+
+function toolSwitch(value: unknown, field: string): ToolSwitch {
+    if (value === true || value === false || value === 'auto') return value;
+    throw new Error(`Config field "${field}" must be true, false or "auto"`);
 }
 
 const RULE_ID_RE = /^[A-Za-z][\w@/.-]*$/;

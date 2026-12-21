@@ -23,12 +23,13 @@ import { applyPatches, baseDirFor, createSnapshot, revertToSnapshot, StalePatchE
 import { DecisionEngine } from '../decision/decision';
 import { Finding, Patch, PythonBridge, ToolStatus, getPythonBridge } from '../bridge/bridge';
 import { logger } from '../logging/logger';
-import { CustomRule, loadConfig } from '../config/config';
+import { CustomRule, FixGuardConfig, loadConfig } from '../config/config';
 import { runCustomRules } from './custom-rules';
 import { Severity, meetsThreshold } from './severity';
 import {
     countBySeverity,
     dedupeFindings,
+    dropSemgrepOverlaps,
     filterFindings,
     isSecurityFinding,
     normalizePaths,
@@ -94,6 +95,36 @@ export interface ScanOptions {
 
 const MAX_FINDINGS_SHOWN = 40;
 
+/** Optional tools that cover the whole project rather than one language */
+export interface ExtraTools {
+    /** Run Semgrep with these rule sets ([] = project's own or p/default); undefined = don't run */
+    semgrepConfigs?: string[];
+    /** Hide Semgrep rules labelled below this confidence */
+    semgrepMinConfidence?: string;
+    /** Run OSV-Scanner instead of npm audit / pip-audit */
+    osv?: boolean;
+}
+
+/** Decide which optional tools run, from the config and what is installed. */
+export function resolveExtraTools(config: Pick<FixGuardConfig, 'semgrep' | 'osvScanner'>, tools: ToolStatus): { extras: ExtraTools; warnings: string[] } {
+    const warnings: string[] = [];
+    const extras: ExtraTools = {};
+    if (config.semgrep.enabled !== false) {
+        if (tools.semgrep) {
+            extras.semgrepConfigs = config.semgrep.config;
+            extras.semgrepMinConfidence = config.semgrep.minConfidence;
+        }
+        else if (config.semgrep.enabled === true) warnings.push('Semgrep is enabled in the config but not installed (pip install semgrep)');
+    }
+    if (config.osvScanner.enabled !== false) {
+        if (tools.osv_scanner) extras.osv = true;
+        else if (config.osvScanner.enabled === true) {
+            warnings.push('OSV-Scanner is enabled in the config but not installed (https://google.github.io/osv-scanner/installation/)');
+        }
+    }
+    return { extras, warnings };
+}
+
 interface AnalysisOutput {
     findings: Finding[];
     warnings: string[];
@@ -109,7 +140,8 @@ export async function analyzeTarget(
     targetPath: string,
     languages: string[],
     ignore: string[],
-    custom?: { baseDir: string; rules: CustomRule[] }
+    custom?: { baseDir: string; rules: CustomRule[] },
+    extras: ExtraTools = {}
 ): Promise<AnalysisOutput> {
     const findings: Finding[] = [];
     const warnings: string[] = [];
@@ -121,7 +153,8 @@ export async function analyzeTarget(
         else if (lang === 'python' || lang === 'go' || lang === 'shell') families.add(lang);
     }
     const unsupported = languages.filter(l => !['javascript', 'typescript', 'python', 'go', 'shell'].includes(l));
-    if (unsupported.length) {
+    // Semgrep's rule sets cover Java, Ruby, PHP, C#, Rust, Kotlin and more
+    if (unsupported.length && !extras.semgrepConfigs) {
         warnings.push(`No linters for ${unsupported.join(', ')} yet - only secret detection runs for those files`);
     }
 
@@ -132,13 +165,28 @@ export async function analyzeTarget(
                 if (f.tool) toolsUsed.add(f.tool);
             }
         } else if (!result.success) {
-            warnings.push(`${label} failed: ${result.error}`);
+            warnings.push(`${label} failed: ${String(result.error).replace(/^RuntimeError: /, '')}`);
         }
     };
 
     for (const family of families) {
         collect(`Static analysis (${family})`, await bridge.analyze({ file: targetPath, language: family, analyzerType: 'static', ignore }));
-        collect(`Security scan (${family})`, await bridge.analyze({ file: targetPath, language: family, analyzerType: 'security', ignore }));
+        collect(`Security scan (${family})`, await bridge.analyze({
+            file: targetPath, language: family, analyzerType: 'security', ignore,
+            options: { skipDependencyAudit: !!extras.osv }
+        }));
+    }
+    if (extras.semgrepConfigs) {
+        const semgrep = await bridge.analyze({
+            file: targetPath, language: 'any', analyzerType: 'semgrep', ignore, options: { semgrepConfigs: extras.semgrepConfigs, semgrepMinConfidence: extras.semgrepMinConfidence }
+        });
+        collect('Semgrep', semgrep);
+        if (semgrep.success) toolsUsed.add('semgrep');
+    }
+    if (extras.osv) {
+        const osv = await bridge.analyze({ file: targetPath, language: 'any', analyzerType: 'dependencies', ignore });
+        collect('OSV-Scanner', osv);
+        if (osv.success) toolsUsed.add('osv-scanner');
     }
     collect('Secret detection', await bridge.analyze({ file: targetPath, language: 'any', analyzerType: 'secrets', ignore }));
     collect('Dockerfile / compose checks', await bridge.analyze({ file: targetPath, language: 'any', analyzerType: 'infra', ignore }));
@@ -159,7 +207,11 @@ export async function analyzeTarget(
         data: hardening.data?.map(f => ({ ...f, tool: f.tool || 'fixguard-hardening' }))
     });
 
-    return { findings: normalizePaths(findings, targetPath), warnings: Array.from(new Set(warnings)), toolsUsed: Array.from(toolsUsed).sort() };
+    return {
+        findings: dropSemgrepOverlaps(normalizePaths(findings, targetPath)),
+        warnings: Array.from(new Set(warnings)),
+        toolsUsed: Array.from(toolsUsed).sort()
+    };
 }
 
 export async function runScan(
@@ -261,8 +313,12 @@ export async function runScan(
             result.warnings.push('Go not installed - skipping go vet, built-in Go security rules still run');
         }
 
-        spinner.start('Running static analysis, security scan and hardening review...');
-        const analysis = await analyzeTarget(bridge, absoluteTarget, families, config.ignore, { baseDir, rules: config.customRules });
+        const { extras, warnings: toolWarnings } = resolveExtraTools(config, tools);
+        result.warnings.push(...toolWarnings);
+
+        spinner.start('Running static analysis, security scan and hardening review' +
+            (extras.semgrepConfigs ? ', Semgrep' : '') + (extras.osv ? ', OSV-Scanner' : '') + '...');
+        const analysis = await analyzeTarget(bridge, absoluteTarget, families, config.ignore, { baseDir, rules: config.customRules }, extras);
         result.warnings.push(...analysis.warnings);
         toolsUsed = analysis.toolsUsed;
 
@@ -407,7 +463,8 @@ export async function runScan(
             const baselineFindings = result.findings;
             const check = await decision.verifyAll(baseDir, {
                 analyze: async () => {
-                    const again = await analyzeTarget(bridge, absoluteTarget, result.environment.languages, config.ignore, { baseDir, rules: config.customRules });
+                    const again = await analyzeTarget(bridge, absoluteTarget, result.environment.languages, config.ignore,
+                        { baseDir, rules: config.customRules }, extras);
                     return filterFindings(dedupeFindings(again.findings), {
                         baseDir, ignore: config.ignore, disabledRules: config.disabledRules
                     }).kept;

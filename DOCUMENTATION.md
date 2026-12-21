@@ -282,7 +282,10 @@ fixguard rules                 # what can be fixed and in which mode
 | Dockerfile / docker-compose | – | Unpinned images, root, `curl \| sh`, secrets in `ENV`/`ARG`, `ADD` from URLs, privileged, Docker socket | – |
 | Kubernetes manifests | – | Privileged, privilege escalation, root, host network/PID/IPC, `hostPath`, added capabilities, unpinned images, no resource limits | – |
 | Terraform (`.tf`) | – | Public buckets, public access block off, public databases, ingress from `0.0.0.0/0` (error for SSH/RDP/database ports), unencrypted storage, logging off | – |
-| Rust, Java, Ruby, PHP, config files | – | Secret detection | – |
+| Java, Ruby, PHP, C#, Rust, Kotlin, GitHub Actions, ... | Semgrep (when installed) | Semgrep (when installed), secret detection | – |
+| Config files | – | Secret detection | – |
+
+**Dependencies:** with [OSV-Scanner](https://google.github.io/osv-scanner/) installed, every lockfile and manifest it understands (npm, Yarn, pnpm, PyPI, Poetry, Go, Cargo, Maven, Gradle, RubyGems, Composer, NuGet, ...) is checked against the OSV database, including indirect dependencies it resolves itself. One finding per vulnerable package names its CVEs and the lowest version that fixes all of them. OSV-Scanner then replaces `npm audit` and `pip-audit`; without it, those two are used.
 
 Built-in security rules include: `eval`/`new Function`, command injection, reflected XSS (`res.send(... req.query ...)`), `innerHTML`, SQL built from strings, pickle, `yaml.load`, `shell=True`, disabled TLS verification, weak hashes, Flask `debug=True`, binding to `0.0.0.0`, and `.env` files with secrets that git does not ignore.
 
@@ -405,6 +408,8 @@ FixGuard reads the first of `.fixguardrc.json`, `.fixguardrc`, `fixguard.config.
   "failOn": "error",
   "runTests": true,
   "python": "python3",
+  "semgrep": { "enabled": "auto", "config": ["p/default"], "minConfidence": "medium" },
+  "osvScanner": { "enabled": "auto" },
   "ai": { "provider": "ollama", "model": "codellama", "baseUrl": "http://localhost:11434" }
 }
 ```
@@ -416,9 +421,28 @@ FixGuard reads the first of `.fixguardrc.json`, `.fixguardrc`, `fixguard.config.
 | `failOn` | Severity that makes `--ci` exit 1 (`info`, `warning`, `error`, `critical`, `none`) | `error` |
 | `runTests` | Run the test suite to verify fixes | `true` |
 | `python` | Python interpreter for the analysis layer | `python3` |
+| `semgrep.enabled` | `"auto"` (run when installed), `true` (also warn when missing), `false` | `"auto"` |
+| `semgrep.config` | Rule sets: registry names (`p/python`, `p/owasp-top-ten`), files or folders | the project's `.semgrep.yml` / `.semgrep/`, else `p/default` |
+| `semgrep.minConfidence` | Hide rules Semgrep labels below this confidence (`low`, `medium`, `high`); unlabelled rules are always kept | `medium` |
+| `osvScanner.enabled` | `"auto"`, `true`, `false` | `"auto"` |
 | `ai` | Defaults for `heal` | Ollama |
 
 `node_modules`, `.git`, `dist`, `build`, virtualenvs, caches and `.fixguard` are always skipped.
+
+### Semgrep and OSV-Scanner
+
+Install either one and FixGuard uses it automatically:
+
+```bash
+pip install semgrep            # or: brew install semgrep
+brew install osv-scanner       # or a release binary from github.com/google/osv-scanner
+fixguard doctor                # shows whether they were found
+```
+
+- Semgrep runs once over the whole project with `--metrics=off`. Registry rule sets such as `p/default` are downloaded from semgrep.dev on each run; for offline use, point `semgrep.config` at local rule files. A Semgrep finding on the same line and CWE as a FixGuard, Bandit or ESLint finding is dropped as a duplicate. `p/default` includes many low-confidence "audit" rules (for example, every `path.join` on a function argument); `minConfidence: "medium"` hides them, `"low"` shows them.
+- OSV-Scanner queries the OSV database (osv.dev) with the names and versions of your dependencies.
+- If either tool fails (no network, unknown rule set), the scan continues and shows the reason as a warning.
+- Rule ids: Semgrep findings keep Semgrep's id (`java.lang.security.audit.formatted-sql-string`); OSV findings are `osv-<package>`. Both work in `disabledRules` and `fixguard-ignore` comments.
 
 ### Custom Rules
 
