@@ -1,5 +1,5 @@
 """
-ProofFix Python Transformation Layer
+FixGuard Python Transformation Layer
 
 This module provides the "how code changes" functionality:
 - AST manipulation
@@ -7,3 +7,5 @@ This module provides the "how code changes" functionality:
 - Security hardening transforms
 - Test generation
 """
+
+from __future__ import annotations

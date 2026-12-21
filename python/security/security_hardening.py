@@ -5,7 +5,7 @@ Analyzes and hardens application security following OWASP best practices.
 
 Security Checks:
 1. Rate limiting on public endpoints
-2. Strict input validation & sanitization  
+2. Strict input validation & sanitization
 3. Secure API key & secret handling
 
 Rules:
@@ -16,11 +16,18 @@ Rules:
 - If behavior impact unclear → do not auto-apply
 """
 
+from __future__ import annotations
+
 import os
 import re
-import ast
-from typing import Any
-from dataclasses import dataclass, asdict
+import sys
+from dataclasses import asdict, dataclass
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from common import env_var_name, iter_files, make_unified_diff, read_lines, sha256_text  # noqa: E402
+
+CODE_EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".py", ".html", ".jinja", ".j2")
 
 
 @dataclass
@@ -65,63 +72,53 @@ OWASP_CATEGORIES = {
 }
 
 
-def analyze(file: str) -> list[dict]:
+def analyze(file: str, ignore: list | None = None) -> list[dict]:
     """
     Analyze a file/directory for security hardening opportunities
-    
+
     Returns list of findings with recommendations
     """
     findings = []
-    
-    if os.path.isfile(file):
-        files_to_check = [file]
-    else:
-        files_to_check = []
-        for root, _, filenames in os.walk(file):
-            for filename in filenames:
-                if filename.endswith(('.js', '.ts', '.py')):
-                    files_to_check.append(os.path.join(root, filename))
-    
-    for filepath in files_to_check:
+
+    for filepath in iter_files(file, CODE_EXTENSIONS, ignore):
         findings.extend(check_rate_limiting(filepath))
         findings.extend(check_input_validation(filepath))
         findings.extend(check_secret_handling(filepath))
         findings.extend(check_sql_injection(filepath))
         findings.extend(check_xss_vulnerabilities(filepath))
-    
+
     return [asdict(f) for f in findings]
 
 
 def generate_fixes(findings: list[dict]) -> list[dict]:
     """
     Generate security hardening patches for findings
-    
+
     Only generates patches for findings where auto-fix is safe
     """
     patches = []
-    
+
     for finding in findings:
         if not finding.get("can_auto_fix", False):
             continue
-        
+
         patch = generate_security_patch(finding)
         if patch:
-            patches.append(asdict(patch))
-    
+            patches.append(patch)
+
     return patches
 
 
 def check_rate_limiting(file: str) -> list[SecurityFinding]:
     """Check for rate limiting on public endpoints"""
     findings = []
-    
-    try:
-        with open(file, 'r', encoding='utf-8') as f:
-            content = f.read()
-            lines = content.split('\n')
-    except Exception:
+
+    raw_lines = read_lines(file)
+    if raw_lines is None:
         return findings
-    
+    content = "".join(raw_lines)
+    lines = content.split('\n')
+
     # Patterns for route definitions
     route_patterns = [
         # Express.js
@@ -131,7 +128,7 @@ def check_rate_limiting(file: str) -> list[SecurityFinding]:
         # Flask
         (r'@app\.route\s*\(\s*["\']([^"\']+)["\']', 'flask'),
     ]
-    
+
     # Check if rate limiting middleware is present
     has_rate_limiting = any([
         'rateLimit' in content,
@@ -140,7 +137,7 @@ def check_rate_limiting(file: str) -> list[SecurityFinding]:
         'flask_limiter' in content,
         '@limiter' in content,
     ])
-    
+
     if not has_rate_limiting:
         # Find routes that need rate limiting
         for line_num, line in enumerate(lines, 1):
@@ -148,7 +145,7 @@ def check_rate_limiting(file: str) -> list[SecurityFinding]:
                 if re.search(pattern, line):
                     findings.append(SecurityFinding(
                         rule="missing-rate-limiting",
-                        severity="warning",
+                        severity="info",
                         line=line_num,
                         column=0,
                         message="Public endpoint without rate limiting",
@@ -159,21 +156,20 @@ def check_rate_limiting(file: str) -> list[SecurityFinding]:
                         recommendation=f"Add rate limiting middleware for {framework}",
                         can_auto_fix=False  # Requires middleware setup
                     ))
-    
+
     return findings
 
 
 def check_input_validation(file: str) -> list[SecurityFinding]:
     """Check for input validation on user inputs"""
     findings = []
-    
-    try:
-        with open(file, 'r', encoding='utf-8') as f:
-            content = f.read()
-            lines = content.split('\n')
-    except Exception:
+
+    raw_lines = read_lines(file)
+    if raw_lines is None:
         return findings
-    
+    content = "".join(raw_lines)
+    lines = content.split('\n')
+
     # Patterns for unvalidated inputs
     input_patterns = [
         # Direct use of request body/params
@@ -185,7 +181,7 @@ def check_input_validation(file: str) -> list[SecurityFinding]:
         (r'\.query\(.*\+.*req\.', "Potential SQL injection via concatenation"),
         (r'\.execute\(.*\+.*req\.', "Potential SQL injection via concatenation"),
     ]
-    
+
     for line_num, line in enumerate(lines, 1):
         for pattern, message in input_patterns:
             if re.search(pattern, line):
@@ -202,42 +198,38 @@ def check_input_validation(file: str) -> list[SecurityFinding]:
                     recommendation="Add schema validation (e.g., Joi, Zod, Pydantic)",
                     can_auto_fix=False
                 ))
-    
+
     return findings
 
 
 def check_secret_handling(file: str) -> list[SecurityFinding]:
     """Check for proper secret handling"""
     findings = []
-    
-    try:
-        with open(file, 'r', encoding='utf-8') as f:
-            content = f.read()
-            lines = content.split('\n')
-    except Exception:
+
+    raw_lines = read_lines(file)
+    if raw_lines is None:
         return findings
-    
+    content = "".join(raw_lines)
+    lines = content.split('\n')
+
     # Patterns for secret mishandling
     secret_patterns = [
-        # Hardcoded secrets
-        (r'(api[_-]?key|secret|password|token)\s*=\s*["\'][a-zA-Z0-9]{10,}["\']', 
-         "Hardcoded secret detected"),
         # Logging secrets
-        (r'console\.(log|error|warn).*\b(password|secret|token|key)\b',
+        (r'console\.(log|error|warn|info|debug)\(.*\b(password|secret|token|api_?key)\b',
          "Potential secret logging"),
-        (r'print\(.*\b(password|secret|token|key)\b',
+        (r'(print|logging\.\w+|logger\.\w+)\(.*\b(password|secret|token|api_?key)\b',
          "Potential secret logging"),
         # Returning secrets in responses
         (r'res\.(json|send)\(.*password',
          "Potential secret in response"),
     ]
-    
+
     for line_num, line in enumerate(lines, 1):
         for pattern, message in secret_patterns:
             if re.search(pattern, line, re.IGNORECASE):
                 findings.append(SecurityFinding(
                     rule="insecure-secret-handling",
-                    severity="critical",
+                    severity="error",
                     line=line_num,
                     column=0,
                     message=message,
@@ -245,35 +237,37 @@ def check_secret_handling(file: str) -> list[SecurityFinding]:
                     category="security-hardening",
                     cwe="CWE-798",
                     owasp="A02:2021",
-                    recommendation="Use environment variables for secrets",
-                    can_auto_fix=True if "Hardcoded" in message else False
+                    recommendation="Never log or return secrets; redact them first",
+                    can_auto_fix=False
                 ))
-    
+
     return findings
 
 
 def check_sql_injection(file: str) -> list[SecurityFinding]:
     """Check for SQL injection vulnerabilities"""
     findings = []
-    
-    try:
-        with open(file, 'r', encoding='utf-8') as f:
-            content = f.read()
-            lines = content.split('\n')
-    except Exception:
+
+    raw_lines = read_lines(file)
+    if raw_lines is None:
         return findings
-    
+    content = "".join(raw_lines)
+    lines = content.split('\n')
+
     # SQL injection patterns
+    # Uppercase SQL keywords followed by the clause that makes them a query,
+    # so ordinary English strings ("please update " + name) do not match.
+    sql = r'(SELECT\b[^"\'`]*\bFROM|INSERT\s+INTO|UPDATE\s+\w+\s+SET|DELETE\s+FROM)\b'
     sql_patterns = [
-        (r'(SELECT|INSERT|UPDATE|DELETE).*\+.*\$\{', "Template literal in SQL query"),
-        (r'(SELECT|INSERT|UPDATE|DELETE).*\+.*\+', "String concatenation in SQL query"),
-        (r'f".*(?:SELECT|INSERT|UPDATE|DELETE).*\{', "F-string in SQL query"),
-        (r'\.format\(.*\).*(?:SELECT|INSERT|UPDATE|DELETE)', "format() in SQL query"),
+        (r'["\']' + r'[^"\']*' + sql + r'[^"\']*["\']\s*\+', "String concatenation in SQL query"),
+        (r'`[^`]*' + sql + r'[^`]*\$\{', "Template literal interpolation in SQL query"),
+        (r'\bf["\'][^"\']*' + sql + r'[^"\']*\{', "f-string interpolation in SQL query"),
+        (r'["\'][^"\']*' + sql + r'[^"\']*["\']\s*(%\s*[\w(]|\.format\()', "String formatting in SQL query"),
     ]
-    
+
     for line_num, line in enumerate(lines, 1):
         for pattern, message in sql_patterns:
-            if re.search(pattern, line, re.IGNORECASE):
+            if re.search(pattern, line):
                 findings.append(SecurityFinding(
                     rule="sql-injection",
                     severity="critical",
@@ -287,29 +281,28 @@ def check_sql_injection(file: str) -> list[SecurityFinding]:
                     recommendation="Use parameterized queries or ORM",
                     can_auto_fix=False
                 ))
-    
+
     return findings
 
 
 def check_xss_vulnerabilities(file: str) -> list[SecurityFinding]:
     """Check for XSS vulnerabilities"""
     findings = []
-    
-    try:
-        with open(file, 'r', encoding='utf-8') as f:
-            content = f.read()
-            lines = content.split('\n')
-    except Exception:
+
+    raw_lines = read_lines(file)
+    if raw_lines is None:
         return findings
-    
+    content = "".join(raw_lines)
+    lines = content.split('\n')
+
     # XSS patterns
     xss_patterns = [
-        (r'innerHTML\s*=', "Direct innerHTML assignment"),
-        (r'dangerouslySetInnerHTML', "React dangerouslySetInnerHTML usage"),
-        (r'document\.write\(', "document.write usage"),
+        (r'innerHTML\s*=', "Direct innerHTML assignment"),  # fixguard-ignore
+        (r'dangerouslySetInnerHTML', "React dangerouslySetInnerHTML usage"),  # fixguard-ignore
+        (r'document\.write\(', "document.write usage"),  # fixguard-ignore
         (r'\|\s*safe\b', "Jinja/Django safe filter usage"),
     ]
-    
+
     for line_num, line in enumerate(lines, 1):
         for pattern, message in xss_patterns:
             if re.search(pattern, line):
@@ -326,82 +319,54 @@ def check_xss_vulnerabilities(file: str) -> list[SecurityFinding]:
                     recommendation="Sanitize user input before rendering",
                     can_auto_fix=False
                 ))
-    
+
     return findings
 
 
-def generate_security_patch(finding: dict) -> SecurityPatch | None:
+def generate_security_patch(finding: dict) -> dict | None:
     """Generate a security hardening patch"""
     rule = finding.get("rule", "")
     file = finding.get("file", "")
     line = finding.get("line", 0)
-    
-    if rule == "insecure-secret-handling":
+
+    if rule in ("insecure-secret-handling", "secret-detection"):
         return generate_env_var_patch(file, line)
-    
+
     return None
 
 
-def generate_env_var_patch(file: str, line_num: int) -> SecurityPatch | None:
-    """Generate patch to move hardcoded secret to env var"""
-    try:
-        with open(file, 'r', encoding='utf-8') as f:
-            lines = f.readlines()
-        
-        if line_num <= 0 or line_num > len(lines):
-            return None
-        
-        original_line = lines[line_num - 1]
-        
-        # Find the secret pattern
-        match = re.search(
-            r'(\w+)\s*=\s*["\']([a-zA-Z0-9_\-]{10,})["\']',
-            original_line
-        )
-        
-        if not match:
-            return None
-        
-        var_name = match.group(1).upper()
-        
-        # Create new line using env var
-        if '.ts' in file or '.js' in file:
-            new_line = original_line.replace(
-                f'"{match.group(2)}"',
-                f'process.env.{var_name}'
-            ).replace(
-                f"'{match.group(2)}'",
-                f'process.env.{var_name}'
-            )
-        else:  # Python
-            new_line = original_line.replace(
-                f'"{match.group(2)}"',
-                f'os.environ.get("{var_name}")'
-            ).replace(
-                f"'{match.group(2)}'",
-                f"os.environ.get('{var_name}')"
-            )
-        
-        # Generate diff
-        import difflib
-        original = lines.copy()
-        lines[line_num - 1] = new_line
-        
-        diff = ''.join(difflib.unified_diff(
-            original,
-            lines,
-            fromfile=f'a/{file}',
-            tofile=f'b/{file}'
-        ))
-        
-        return SecurityPatch(
-            file=file,
-            diff=diff,
-            confidence=0.85,
-            description=f"Move hardcoded secret to environment variable {var_name}",
-            owasp_category="A02:2021",
-            breaking_change=False
-        )
-        
-    except Exception:
+def generate_env_var_patch(file: str, line_num: int) -> dict | None:
+    """Generate patch to move a hardcoded secret to an environment variable"""
+    lines = read_lines(file)
+    if lines is None or line_num <= 0 or line_num > len(lines):
         return None
+
+    original_line = lines[line_num - 1]
+    match = re.search(r'(\w+)["\']?\]?\s*[:=]\s*(["\'])([A-Za-z0-9_\-]{10,})\2', original_line)
+    if not match:
+        return None
+
+    var_name = env_var_name(match.group(1))
+    literal = match.group(2) + match.group(3) + match.group(2)
+    if file.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")):
+        replacement = f"process.env.{var_name}"
+    elif file.endswith(".py"):
+        if not any(re.match(r"^\s*import\s+(.*,\s*)?os(\s*,.*)?\s*$", ln) for ln in lines):
+            return None  # needs 'import os' first
+        replacement = f'os.environ.get("{var_name}")'
+    else:
+        return None
+
+    updated = list(lines)
+    updated[line_num - 1] = original_line.replace(literal, replacement, 1)
+
+    return {
+        "file": file,
+        "diff": make_unified_diff(lines, updated, file),
+        "confidence": 0.7,
+        "description": f"Move hardcoded secret to environment variable {var_name}",
+        "owasp_category": "A07:2021",
+        "breaking_change": True,  # the variable must now be set at runtime
+        "originalHash": sha256_text("".join(lines)),
+        "newContent": "".join(updated),
+    }

@@ -3,9 +3,9 @@ requires = ["setuptools>=61.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "prooffix-transformers"
+name = "fixguard-python"
 version = "0.1.0"
-description = "Python transformation layer for ProofFix"
+description = "Python transformation layer for FixGuard"
 requires-python = ">=3.10"
 dependencies = [
     "tree-sitter>=0.20.0",
@@ -26,6 +26,7 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-p no:cacheprovider"
 python_files = "test_*.py"
 
 [tool.ruff]

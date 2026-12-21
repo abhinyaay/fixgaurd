@@ -5,6 +5,7 @@
  * - Ollama (local, free, default)
  * - OpenAI (API key required)
  * - Anthropic (API key required)
+ * - Groq (API key required, free tier)
  */
 
 import { Finding, Patch } from '../bridge/bridge';
@@ -20,6 +21,7 @@ export interface TestFailure {
 
 export interface AIProviderConfig {
     provider: 'ollama' | 'openai' | 'anthropic' | 'groq';
+    /** Empty string = provider default */
     model: string;
     apiKey?: string;
     baseUrl?: string;
@@ -39,9 +41,10 @@ export interface AIProvider {
     generateTests(finding: Finding, sourceCode: string, testFramework: string): Promise<GeneratedTest[]>;
 
     /**
-     * Generate a fix for a failing test
+     * Generate a fix for a failing test. The returned patch carries the full
+     * new file content in `newContent`.
      */
-    generateFix(failure: TestFailure, sourceCode: string): Promise<Patch | null>;
+    generateFix(failure: TestFailure, sourceCode: string, context?: FixContext): Promise<Patch | null>;
 
     /**
      * Check if the provider is available
@@ -49,78 +52,79 @@ export interface AIProvider {
     isAvailable(): Promise<boolean>;
 }
 
+export type ProviderName = 'ollama' | 'openai' | 'anthropic' | 'groq';
+
+export const PROVIDERS: ProviderName[] = ['ollama', 'openai', 'anthropic', 'groq'];
+
+/** Default model per provider (used when --model is not given). */
+export const DEFAULT_MODELS: Record<ProviderName, string> = {
+    ollama: 'codellama',
+    openai: 'gpt-4o-mini',
+    anthropic: 'claude-sonnet-5-6',
+    groq: 'llama-3.3-70b-versatile'
+};
+
+/** Environment variable holding each provider's API key. */
+export const API_KEY_ENV: Record<ProviderName, string | null> = {
+    ollama: null,
+    openai: 'OPENAI_API_KEY',
+    anthropic: 'ANTHROPIC_API_KEY',
+    groq: 'GROQ_API_KEY'
+};
+
+export function parseProvider(value: string): ProviderName {
+    const normalized = value.toLowerCase() as ProviderName;
+    if (!PROVIDERS.includes(normalized)) {
+        throw new Error(`Unknown AI provider: ${value}. Valid providers: ${PROVIDERS.join(', ')}`);
+    }
+    return normalized;
+}
+
+/** Extra context for a fix request */
+export interface FixContext {
+    /** Path of the source file the AI should rewrite */
+    sourceFile: string;
+    /** Content of the failing test file, if different from the source */
+    testCode?: string;
+}
+
+const REQUEST_TIMEOUT_MS = 5 * 60 * 1000;
+
 /**
  * Create an AI provider based on configuration
  */
 export function createAIProvider(config: AIProviderConfig): AIProvider {
-    switch (config.provider) {
+    const provider = parseProvider(config.provider);
+    const resolved: AIProviderConfig = {
+        ...config,
+        provider,
+        model: config.model || DEFAULT_MODELS[provider],
+        apiKey: config.apiKey || (API_KEY_ENV[provider] ? process.env[API_KEY_ENV[provider] as string] : undefined)
+    };
+    switch (provider) {
         case 'ollama':
-            return new OllamaProvider(config);
+            return new OllamaProvider(resolved);
         case 'openai':
-            return new OpenAIProvider(config);
+            return new OpenAIProvider(resolved);
         case 'anthropic':
-            return new AnthropicProvider(config);
+            return new AnthropicProvider(resolved);
         case 'groq':
-            return new GroqProvider(config);
-        default:
-            throw new Error(`Unknown AI provider: ${config.provider}`);
+            return new GroqProvider(resolved);
     }
 }
 
-/**
- * Ollama Provider - Local, free AI
- */
-export class OllamaProvider implements AIProvider {
-    private baseUrl: string;
-    private model: string;
-
-    constructor(config: AIProviderConfig) {
-        this.baseUrl = config.baseUrl || 'http://localhost:11434';
-        this.model = config.model || 'codellama';
+/** Pull the code out of a model reply (fenced block if present). */
+export function extractCode(response: string): string {
+    const fences = [...response.matchAll(/```[\w+-]*[^\n]*\n([\s\S]*?)```/g)];
+    if (fences.length > 0) {
+        // The longest block is almost always the full file
+        return fences.map(m => m[1]).sort((a, b) => b.length - a.length)[0].replace(/\s+$/, '') + '\n';
     }
+    return response.trim() ? response.trim() + '\n' : '';
+}
 
-    async isAvailable(): Promise<boolean> {
-        try {
-            const response = await fetch(`${this.baseUrl}/api/tags`);
-            return response.ok;
-        } catch {
-            return false;
-        }
-    }
-
-    async generateTests(finding: Finding, sourceCode: string, testFramework: string): Promise<GeneratedTest[]> {
-        const prompt = this.buildTestGenerationPrompt(finding, sourceCode, testFramework);
-        const response = await this.chat(prompt);
-        return this.parseTestResponse(response, finding.file || '', testFramework);
-    }
-
-    async generateFix(failure: TestFailure, sourceCode: string): Promise<Patch | null> {
-        const prompt = this.buildFixPrompt(failure, sourceCode);
-        const response = await this.chat(prompt);
-        return this.parseFixResponse(response, failure.file);
-    }
-
-    private async chat(prompt: string): Promise<string> {
-        const response = await fetch(`${this.baseUrl}/api/generate`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                model: this.model,
-                prompt,
-                stream: false
-            })
-        });
-
-        if (!response.ok) {
-            throw new Error(`Ollama API error: ${response.statusText}`);
-        }
-
-        const data = await response.json() as { response: string };
-        return data.response;
-    }
-
-    private buildTestGenerationPrompt(finding: Finding, sourceCode: string, testFramework: string): string {
-        return `You are a test generation expert. Generate a test for the following code issue.
+export function buildTestGenerationPrompt(finding: Finding, sourceCode: string, testFramework: string): string {
+    return `You are a test generation expert. Write a ${testFramework} test for the following code issue.
 
 ISSUE:
 - Rule: ${finding.rule}
@@ -128,272 +132,234 @@ ISSUE:
 - Line: ${finding.line}
 - Severity: ${finding.severity}
 
-SOURCE CODE:
+SOURCE CODE (${finding.file || 'unknown file'}):
 \`\`\`
 ${sourceCode}
 \`\`\`
 
-TEST FRAMEWORK: ${testFramework}
+The test must:
+1. Fail with the current buggy code
+2. Pass once the bug is fixed
+3. Be minimal and focused on this specific issue
 
-Generate a test that:
-1. Fails with the current buggy code
-2. Will pass when the bug is fixed
-3. Is minimal and focused on this specific issue
+Return ONLY the test code in a single fenced code block.`;
+}
 
-Return ONLY the test code, no explanations.`;
-    }
+export function buildFixPrompt(failure: TestFailure, sourceCode: string, context?: FixContext): string {
+    return `You are fixing a bug so that a failing test passes.
 
-    private buildFixPrompt(failure: TestFailure, sourceCode: string): string {
-        return `You are a code fixing expert. Fix the following failing test.
-
-TEST FAILURE:
-- Test: ${failure.testName}
-- Error: ${failure.error}
-${failure.expected ? `- Expected: ${failure.expected}` : ''}
-${failure.actual ? `- Actual: ${failure.actual}` : ''}
-
-SOURCE CODE:
+FAILING TEST: ${failure.testName}
+TEST FILE: ${failure.file}
+ERROR:
+${failure.error.slice(0, 4000)}
+${failure.expected ? `EXPECTED: ${failure.expected}\n` : ''}${failure.actual ? `ACTUAL: ${failure.actual}\n` : ''}${context?.testCode ? `
+TEST CODE:
+\`\`\`
+${context.testCode}
+\`\`\`
+` : ''}
+SOURCE FILE TO FIX (${context?.sourceFile || failure.file}):
 \`\`\`
 ${sourceCode}
 \`\`\`
 
-Generate a minimal fix that makes the test pass.
-Return ONLY the fixed code, no explanations.`;
+Rules:
+- Fix the source file, not the test.
+- Make the smallest change that makes the test pass without breaking other behaviour.
+- Return the COMPLETE updated source file (every line, not a snippet or diff) in a single fenced code block, with no explanation.`;
+}
+
+/**
+ * Reject replies that are clearly not a full file (e.g. a 3-line snippet
+ * for a 200-line module), which would otherwise destroy the source file.
+ */
+export function looksLikeFullFile(original: string, candidate: string): boolean {
+    if (!candidate.trim()) return false;
+    const originalLines = original.split('\n').length;
+    const candidateLines = candidate.split('\n').length;
+    if (originalLines >= 20 && candidateLines < originalLines * 0.5) return false;
+    return candidate.length >= original.length * 0.4;
+}
+
+/**
+ * Shared logic: providers only implement `chat` and `isAvailable`.
+ */
+abstract class BaseProvider implements AIProvider {
+    protected model: string;
+    protected confidence = 0.7;
+
+    constructor(config: AIProviderConfig) {
+        this.model = config.model;
     }
 
-    private parseTestResponse(response: string, file: string, testFramework: string): GeneratedTest[] {
-        // Extract code block from response
-        const codeMatch = response.match(/```(?:\w+)?\n([\s\S]*?)```/);
-        const code = codeMatch ? codeMatch[1].trim() : response.trim();
+    abstract isAvailable(): Promise<boolean>;
+    protected abstract chat(prompt: string): Promise<string>;
 
-        return [{
-            code,
-            testFramework,
-            targetFile: file,
-            description: 'AI-generated test'
-        }];
+    async generateTests(finding: Finding, sourceCode: string, testFramework: string): Promise<GeneratedTest[]> {
+        const response = await this.chat(buildTestGenerationPrompt(finding, sourceCode, testFramework));
+        const code = extractCode(response);
+        return code ? [{ code, testFramework, targetFile: finding.file || '', description: 'AI-generated test' }] : [];
     }
 
-    private parseFixResponse(response: string, file: string): Patch | null {
-        const codeMatch = response.match(/```(?:\w+)?\n([\s\S]*?)```/);
-        const code = codeMatch ? codeMatch[1].trim() : response.trim();
-
-        if (!code) return null;
-
+    async generateFix(failure: TestFailure, sourceCode: string, context?: FixContext): Promise<Patch | null> {
+        const response = await this.chat(buildFixPrompt(failure, sourceCode, context));
+        const code = extractCode(response);
+        if (!code || !looksLikeFullFile(sourceCode, code) || code === sourceCode) return null;
         return {
-            file,
-            diff: code, // For AI fixes, we store the full replacement code
-            confidence: 0.7,
-            description: 'AI-generated fix'
+            file: context?.sourceFile || failure.file,
+            diff: '',
+            newContent: code,
+            confidence: this.confidence,
+            description: `AI-generated fix for "${failure.testName}"`
         };
+    }
+
+    protected async post(url: string, headers: Record<string, string>, body: unknown): Promise<any> {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+        try {
+            const response = await fetch(url, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', ...headers },
+                body: JSON.stringify(body),
+                signal: controller.signal
+            });
+            if (!response.ok) {
+                const detail = await response.text().catch(() => '');
+                throw new Error(`${this.constructor.name.replace('Provider', '')} API error ${response.status}: ${detail.slice(0, 300) || response.statusText}`);
+            }
+            return await response.json();
+        } finally {
+            clearTimeout(timer);
+        }
     }
 }
 
 /**
- * OpenAI Provider - GPT-4 and other models
+ * Ollama Provider - Local, free AI
  */
-export class OpenAIProvider implements AIProvider {
-    private apiKey: string;
-    private model: string;
+export class OllamaProvider extends BaseProvider {
     private baseUrl: string;
 
     constructor(config: AIProviderConfig) {
+        super({ ...config, model: config.model || DEFAULT_MODELS.ollama });
+        const host = config.baseUrl || process.env.OLLAMA_HOST || 'http://localhost:11434';
+        this.baseUrl = (host.startsWith('http') ? host : `http://${host}`).replace(/\/$/, '');
+    }
+
+    async isAvailable(): Promise<boolean> {
+        try {
+            const response = await fetch(`${this.baseUrl}/api/tags`);
+            if (!response.ok) return false;
+            const data = await response.json() as { models?: Array<{ name: string }> };
+            const names = (data.models || []).map(m => m.name);
+            // "codellama" matches "codellama:latest"
+            return names.length === 0 || names.some(n => n === this.model || n.split(':')[0] === this.model.split(':')[0]);
+        } catch {
+            return false;
+        }
+    }
+
+    protected async chat(prompt: string): Promise<string> {
+        const data = await this.post(`${this.baseUrl}/api/generate`, {}, {
+            model: this.model,
+            prompt,
+            stream: false,
+            options: { temperature: 0.1 }
+        }) as { response: string };
+        return data.response || '';
+    }
+}
+
+/**
+ * OpenAI Provider (and any OpenAI-compatible endpoint via baseUrl)
+ */
+export class OpenAIProvider extends BaseProvider {
+    private apiKey: string;
+    private baseUrl: string;
+
+    constructor(config: AIProviderConfig) {
+        super({ ...config, model: config.model || DEFAULT_MODELS.openai });
         if (!config.apiKey) {
             throw new Error('OpenAI API key required. Set OPENAI_API_KEY environment variable.');
         }
         this.apiKey = config.apiKey;
-        this.model = config.model || 'gpt-4';
-        this.baseUrl = config.baseUrl || 'https://api.openai.com/v1';
+        this.baseUrl = (config.baseUrl || 'https://api.openai.com/v1').replace(/\/$/, '');
+        this.confidence = 0.8;
     }
 
     async isAvailable(): Promise<boolean> {
         return !!this.apiKey;
     }
 
-    async generateTests(finding: Finding, sourceCode: string, testFramework: string): Promise<GeneratedTest[]> {
-        const response = await this.chat(
-            this.buildTestPrompt(finding, sourceCode, testFramework)
-        );
-        return this.parseTestResponse(response, finding.file || '', testFramework);
-    }
-
-    async generateFix(failure: TestFailure, sourceCode: string): Promise<Patch | null> {
-        const response = await this.chat(
-            this.buildFixPrompt(failure, sourceCode)
-        );
-        return this.parseFixResponse(response, failure.file);
-    }
-
-    private async chat(prompt: string): Promise<string> {
-        const response = await fetch(`${this.baseUrl}/chat/completions`, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${this.apiKey}`
-            },
-            body: JSON.stringify({
-                model: this.model,
-                messages: [{ role: 'user', content: prompt }],
-                temperature: 0.2
-            })
-        });
-
-        if (!response.ok) {
-            throw new Error(`OpenAI API error: ${response.statusText}`);
-        }
-
-        const data = await response.json() as { choices: Array<{ message: { content: string } }> };
-        return data.choices[0]?.message?.content || '';
-    }
-
-    private buildTestPrompt(finding: Finding, sourceCode: string, testFramework: string): string {
-        return `Generate a ${testFramework} test for this issue:
-Rule: ${finding.rule}
-Message: ${finding.message}
-Line: ${finding.line}
-
-Code:
-${sourceCode}
-
-Return only the test code.`;
-    }
-
-    private buildFixPrompt(failure: TestFailure, sourceCode: string): string {
-        return `Fix this failing test:
-Test: ${failure.testName}
-Error: ${failure.error}
-
-Code:
-${sourceCode}
-
-Return only the fixed code.`;
-    }
-
-    private parseTestResponse(response: string, file: string, testFramework: string): GeneratedTest[] {
-        const codeMatch = response.match(/```(?:\w+)?\n([\s\S]*?)```/);
-        const code = codeMatch ? codeMatch[1].trim() : response.trim();
-        return [{ code, testFramework, targetFile: file, description: 'AI-generated test' }];
-    }
-
-    private parseFixResponse(response: string, file: string): Patch | null {
-        const codeMatch = response.match(/```(?:\w+)?\n([\s\S]*?)```/);
-        const code = codeMatch ? codeMatch[1].trim() : response.trim();
-        if (!code) return null;
-        return { file, diff: code, confidence: 0.8, description: 'AI-generated fix' };
+    protected async chat(prompt: string): Promise<string> {
+        const data = await this.post(`${this.baseUrl}/chat/completions`, { Authorization: `Bearer ${this.apiKey}` }, {
+            model: this.model,
+            messages: [{ role: 'user', content: prompt }],
+            temperature: 0.1
+        }) as { choices: Array<{ message: { content: string } }> };
+        return data.choices?.[0]?.message?.content || '';
     }
 }
 
 /**
  * Anthropic Provider - Claude models
  */
-export class AnthropicProvider implements AIProvider {
+export class AnthropicProvider extends BaseProvider {
     private apiKey: string;
-    private model: string;
 
     constructor(config: AIProviderConfig) {
+        super({ ...config, model: config.model || DEFAULT_MODELS.anthropic });
         if (!config.apiKey) {
             throw new Error('Anthropic API key required. Set ANTHROPIC_API_KEY environment variable.');
         }
         this.apiKey = config.apiKey;
-        this.model = config.model || 'claude-3-sonnet-20240229';
+        this.confidence = 0.85;
     }
 
     async isAvailable(): Promise<boolean> {
         return !!this.apiKey;
     }
 
-    async generateTests(finding: Finding, sourceCode: string, testFramework: string): Promise<GeneratedTest[]> {
-        const response = await this.chat(`Generate a ${testFramework} test for: ${finding.message}\n\nCode:\n${sourceCode}`);
-        const codeMatch = response.match(/```(?:\w+)?\n([\s\S]*?)```/);
-        const code = codeMatch ? codeMatch[1].trim() : response.trim();
-        return [{ code, testFramework, targetFile: finding.file || '', description: 'AI-generated test' }];
-    }
-
-    async generateFix(failure: TestFailure, sourceCode: string): Promise<Patch | null> {
-        const response = await this.chat(`Fix this test failure: ${failure.error}\n\nCode:\n${sourceCode}`);
-        const codeMatch = response.match(/```(?:\w+)?\n([\s\S]*?)```/);
-        const code = codeMatch ? codeMatch[1].trim() : response.trim();
-        if (!code) return null;
-        return { file: failure.file, diff: code, confidence: 0.85, description: 'AI-generated fix' };
-    }
-
-    private async chat(prompt: string): Promise<string> {
-        const response = await fetch('https://api.anthropic.com/v1/messages', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'x-api-key': this.apiKey,
-                'anthropic-version': '2023-06-01'
-            },
-            body: JSON.stringify({
-                model: this.model,
-                max_tokens: 4096,
-                messages: [{ role: 'user', content: prompt }]
-            })
-        });
-
-        if (!response.ok) {
-            throw new Error(`Anthropic API error: ${response.statusText}`);
-        }
-
-        const data = await response.json() as { content: Array<{ text: string }> };
-        return data.content[0]?.text || '';
+    protected async chat(prompt: string): Promise<string> {
+        const data = await this.post('https://api.anthropic.com/v1/messages', {
+            'x-api-key': this.apiKey,
+            'anthropic-version': '2023-06-01'
+        }, {
+            model: this.model,
+            max_tokens: 16000,
+            messages: [{ role: 'user', content: prompt }]
+        }) as { content: Array<{ type: string; text?: string }> };
+        return (data.content || []).filter(b => b.type === 'text').map(b => b.text || '').join('');
     }
 }
 
 /**
- * Groq Provider - Fast, free inference
+ * Groq Provider - Fast inference with a free tier
  */
-export class GroqProvider implements AIProvider {
+export class GroqProvider extends BaseProvider {
     private apiKey: string;
-    private model: string;
 
     constructor(config: AIProviderConfig) {
+        super({ ...config, model: config.model || DEFAULT_MODELS.groq });
         if (!config.apiKey) {
             throw new Error('Groq API key required. Set GROQ_API_KEY environment variable.');
         }
         this.apiKey = config.apiKey;
-        this.model = config.model || 'llama-3.1-70b-versatile';
+        this.confidence = 0.75;
     }
 
     async isAvailable(): Promise<boolean> {
         return !!this.apiKey;
     }
 
-    async generateTests(finding: Finding, sourceCode: string, testFramework: string): Promise<GeneratedTest[]> {
-        const response = await this.chat(`Generate a ${testFramework} test for: ${finding.message}\n\nCode:\n${sourceCode}`);
-        const codeMatch = response.match(/```(?:\w+)?\n([\s\S]*?)```/);
-        const code = codeMatch ? codeMatch[1].trim() : response.trim();
-        return [{ code, testFramework, targetFile: finding.file || '', description: 'AI-generated test' }];
-    }
-
-    async generateFix(failure: TestFailure, sourceCode: string): Promise<Patch | null> {
-        const response = await this.chat(`Fix: ${failure.error}\n\nCode:\n${sourceCode}`);
-        const codeMatch = response.match(/```(?:\w+)?\n([\s\S]*?)```/);
-        const code = codeMatch ? codeMatch[1].trim() : response.trim();
-        if (!code) return null;
-        return { file: failure.file, diff: code, confidence: 0.75, description: 'AI-generated fix' };
-    }
-
-    private async chat(prompt: string): Promise<string> {
-        const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                'Authorization': `Bearer ${this.apiKey}`
-            },
-            body: JSON.stringify({
-                model: this.model,
-                messages: [{ role: 'user', content: prompt }]
-            })
-        });
-
-        if (!response.ok) {
-            throw new Error(`Groq API error: ${response.statusText}`);
-        }
-
-        const data = await response.json() as { choices: Array<{ message: { content: string } }> };
-        return data.choices[0]?.message?.content || '';
+    protected async chat(prompt: string): Promise<string> {
+        const data = await this.post('https://api.groq.com/openai/v1/chat/completions', { Authorization: `Bearer ${this.apiKey}` }, {
+            model: this.model,
+            messages: [{ role: 'user', content: prompt }],
+            temperature: 0.1
+        }) as { choices: Array<{ message: { content: string } }> };
+        return data.choices?.[0]?.message?.content || '';
     }
 }
 
@@ -414,7 +380,7 @@ export function getSetupInstructions(provider: string): string {
 │  ollama serve                                               │
 │                                                             │
 │  # Step 3: Pull a model (one-time, ~4GB download)           │
-│  ollama pull codellama                                      │
+│  ollama pull codellama   (or: qwen2.5-coder)                │
 │                                                             │
 │  # Step 4: Retry the command                                │
 │  fixguard heal .                                            │

@@ -26,7 +26,14 @@ fixguard heal .
 | `fixguard scan` | Analyze code for issues |
 | `fixguard heal` | AI-powered test & fix loop |
 | `fixguard report` | Generate reports |
-| `fixguard rollback` | Revert changes |
+| `fixguard rollback` | Revert changes (`rollback latest`) |
+| `fixguard apply` | Apply proposals from a guided-refactor scan |
+| `fixguard history` | List previous runs |
+| `fixguard doctor` | Check installed tools |
+| `fixguard init` | Create a config file |
+| `fixguard rules` | List fixable rules |
+
+See [DOCUMENTATION.md](./DOCUMENTATION.md) for every option, the config file and inline `fixguard-ignore` comments.
 
 ---
 
@@ -112,7 +119,7 @@ fixguard heal . --ai-provider=groq
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--ai-provider` | ollama, groq, openai, anthropic | ollama |
-| `--model` | AI model name | codellama |
+| `--model` | AI model name | per provider (ollama: codellama) |
 | `--max-iterations` | Max fix attempts | 5 |
 | `--dry-run` | Preview only | false |
 
@@ -128,7 +135,7 @@ fixguard heal . --ai-provider=groq
 
 # OpenAI (cloud, paid)
 export OPENAI_API_KEY=sk-...
-fixguard heal . --ai-provider=openai --model=gpt-4
+fixguard heal . --ai-provider=openai --model=gpt-4o
 
 # Anthropic (cloud, paid)
 export ANTHROPIC_API_KEY=sk-ant-...
@@ -247,6 +254,9 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '20'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - run: npm install -g fixguard
       - run: fixguard scan . --ci
 ```
@@ -265,8 +275,9 @@ fixguard:
 
 | Code | Meaning |
 |------|---------|
-| 0 | Success, no issues |
-| 1 | Issues found or error |
+| 0 | Success (no findings at or above the threshold) |
+| 1 | Findings at or above `failOn` / `--fail-on`, or fixes failed verification and were rolled back |
+| 2 | FixGuard could not run (bad path, missing Python, invalid config) |
 
 ---
 
@@ -278,7 +289,8 @@ After running FixGuard:
 your-project/
 ├── .fixguard/
 │   ├── logs/           # Run logs (JSON)
-│   ├── snapshots/      # Git snapshots
+│   ├── runs/           # Scan results (report/history/apply)
+│   ├── snapshots/      # Original copies of modified files
 │   └── reports/        # Generated reports
 ```
 
@@ -323,6 +335,6 @@ fixguard rollback --help
 ## Links
 
 - **Feedback:** https://fixgaurd.online/feedback
-- **Issues:** https://github.com/your-org/fixguard/issues
+- **Issues:** https://github.com/abhinyaay/fixgaurd/issues
 - **Documentation:** [DOCUMENTATION.md](./DOCUMENTATION.md)
 - **Installation:** [INSTALLATION.md](./INSTALLATION.md)

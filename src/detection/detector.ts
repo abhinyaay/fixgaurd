@@ -18,7 +18,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
-import { glob } from 'glob';
+import { findFiles } from '../core/walk';
 import { logger } from '../logging/logger';
 
 export interface Environment {
@@ -48,7 +48,7 @@ interface FrameworkSignature {
 const LANGUAGE_SIGNATURES: Record<string, LanguageSignature> = {
     typescript: {
         extensions: ['.ts', '.tsx'],
-        manifests: ['package.json'],
+        manifests: [],
         configFiles: ['tsconfig.json']
     },
     javascript: {
@@ -100,6 +100,11 @@ const LANGUAGE_SIGNATURES: Record<string, LanguageSignature> = {
         extensions: ['.kt', '.kts'],
         manifests: ['build.gradle.kts'],
         configFiles: []
+    },
+    shell: {
+        extensions: ['.sh', '.bash'],
+        manifests: [],
+        configFiles: []
     }
 };
 
@@ -113,7 +118,7 @@ const FRAMEWORK_SIGNATURES: FrameworkSignature[] = [
     { language: 'javascript', patterns: [], dependencies: ['express'] },
     { language: 'javascript', patterns: [], dependencies: ['fastify'] },
     { language: 'javascript', patterns: [], dependencies: ['koa'] },
-    { language: 'javascript', patterns: [], dependencies: ['nestjs'] },
+    { language: 'javascript', patterns: [], dependencies: ['@nestjs/core'] },
 
     // Python
     { language: 'python', patterns: ['manage.py', 'settings.py'], dependencies: ['django'] },
@@ -129,6 +134,14 @@ const FRAMEWORK_SIGNATURES: FrameworkSignature[] = [
     { language: 'go', patterns: [], dependencies: ['github.com/gin-gonic/gin'] },
     { language: 'go', patterns: [], dependencies: ['github.com/labstack/echo'] },
 ];
+
+// Directories never worth globbing through
+export const IGNORE_GLOBS = [
+    '**/node_modules/**', '**/dist/**', '**/build/**', '**/.git/**', '**/.fixguard/**',
+    '**/coverage/**', '**/.venv/**', '**/venv/**', '**/__pycache__/**', '**/target/**', '**/vendor/**'
+];
+
+const JS_LANGUAGES = ['javascript', 'typescript'];
 
 // Test framework patterns
 const TEST_FRAMEWORK_PATTERNS: Record<string, string[]> = {
@@ -157,17 +170,24 @@ export async function detectEnvironment(targetPath: string): Promise<Environment
         apiLayers: []
     };
 
-    const absolutePath = path.resolve(targetPath);
+    const resolved = path.resolve(targetPath);
 
-    if (!fs.existsSync(absolutePath)) {
-        throw new Error(`Path does not exist: ${absolutePath}`);
+    if (!fs.existsSync(resolved)) {
+        throw new Error(`Path does not exist: ${resolved}`);
     }
 
-    const stats = fs.statSync(absolutePath);
+    const stats = fs.statSync(resolved);
     const isDirectory = stats.isDirectory();
+    if (!isDirectory) {
+        // Single file: language from its extension, project info from its directory
+        environment.languages = await detectLanguages(resolved, false);
+    }
+    const absolutePath = isDirectory ? resolved : path.dirname(resolved);
 
     // Detect languages
-    environment.languages = await detectLanguages(absolutePath, isDirectory);
+    if (isDirectory) {
+        environment.languages = await detectLanguages(absolutePath, true);
+    }
     logger.debug('Languages detected', { languages: environment.languages });
 
     // Detect frameworks
@@ -227,11 +247,7 @@ async function detectLanguages(basePath: string, isDirectory: boolean): Promise<
 
         // Check for file extensions (limited scan)
         for (const ext of sig.extensions) {
-            const files = await glob(`**/*${ext}`, {
-                cwd: basePath,
-                ignore: ['**/node_modules/**', '**/dist/**', '**/build/**', '**/.git/**'],
-                maxDepth: 5
-            });
+            const files = findFiles(`**/*${ext}`, { cwd: basePath, maxDepth: 6, limit: 1 });
             if (files.length > 0) {
                 detected.add(lang);
                 break;
@@ -245,37 +261,58 @@ async function detectLanguages(basePath: string, isDirectory: boolean): Promise<
 async function detectFrameworks(basePath: string, languages: string[]): Promise<string[]> {
     const detected = new Set<string>();
 
+    const jsDeps = readPackageDependencies(basePath);
+    const pythonDeps = readPythonDependencies(basePath);
+
     for (const sig of FRAMEWORK_SIGNATURES) {
-        if (!languages.includes(sig.language)) continue;
+        const isJs = JS_LANGUAGES.includes(sig.language);
+        const languageMatches = isJs
+            ? languages.some(l => JS_LANGUAGES.includes(l))
+            : languages.includes(sig.language);
+        if (!languageMatches) continue;
 
         // Check patterns
         for (const pattern of sig.patterns) {
-            const files = await glob(pattern, { cwd: basePath, maxDepth: 2 });
+            const files = findFiles(pattern, { cwd: basePath, maxDepth: 2, limit: 1 });
             if (files.length > 0 && sig.dependencies) {
                 detected.add(sig.dependencies[0]);
             }
         }
 
-        // Check dependencies in package.json
-        if (sig.dependencies && (languages.includes('javascript') || languages.includes('typescript'))) {
-            const packagePath = path.join(basePath, 'package.json');
-            if (fs.existsSync(packagePath)) {
-                try {
-                    const pkg = JSON.parse(fs.readFileSync(packagePath, 'utf-8'));
-                    const allDeps = { ...pkg.dependencies, ...pkg.devDependencies };
-                    for (const dep of sig.dependencies) {
-                        if (allDeps[dep]) {
-                            detected.add(dep);
-                        }
-                    }
-                } catch {
-                    // Ignore parse errors
-                }
-            }
+        // Check declared dependencies
+        for (const dep of sig.dependencies || []) {
+            if (isJs && jsDeps.has(dep)) detected.add(dep);
+            if (sig.language === 'python' && pythonDeps.has(dep)) detected.add(dep);
         }
     }
 
     return Array.from(detected);
+}
+
+function readPackageDependencies(basePath: string): Set<string> {
+    const packagePath = path.join(basePath, 'package.json');
+    if (!fs.existsSync(packagePath)) return new Set();
+    try {
+        const pkg = JSON.parse(fs.readFileSync(packagePath, 'utf-8'));
+        return new Set(Object.keys({ ...pkg.dependencies, ...pkg.devDependencies, ...pkg.peerDependencies }));
+    } catch {
+        return new Set();
+    }
+}
+
+/** Dependency names from requirements*.txt, pyproject.toml and Pipfile (lower-cased). */
+export function readPythonDependencies(basePath: string): Set<string> {
+    const deps = new Set<string>();
+    const files = ['requirements.txt', 'requirements-dev.txt', 'pyproject.toml', 'Pipfile', 'setup.py'];
+    for (const file of files) {
+        const filePath = path.join(basePath, file);
+        if (!fs.existsSync(filePath)) continue;
+        const text = fs.readFileSync(filePath, 'utf-8');
+        for (const match of text.matchAll(/^\s*["']?([A-Za-z0-9_.-]+)\s*(?:\[[^\]]*\])?\s*(?:[<>=!~;"',]|$)/gm)) {
+            deps.add(match[1].toLowerCase());
+        }
+    }
+    return deps;
 }
 
 async function detectBuildSystems(basePath: string): Promise<string[]> {
@@ -329,7 +366,7 @@ async function detectTestFrameworks(basePath: string): Promise<string[]> {
                     }
                 }
             } else {
-                const files = await glob(pattern, { cwd: basePath, maxDepth: 5 });
+                const files = findFiles(pattern, { cwd: basePath, maxDepth: 5, limit: 1 });
                 if (files.length > 0) {
                     detected.add(framework);
                     break;
@@ -368,7 +405,7 @@ async function detectApiLayers(basePath: string, frameworks: string[]): Promise<
     const detected = new Set<string>();
 
     // GraphQL detection
-    const gqlFiles = await glob('**/*.{graphql,gql}', { cwd: basePath, maxDepth: 5 });
+    const gqlFiles = findFiles('**/*.{graphql,gql}', { cwd: basePath, maxDepth: 5, limit: 1 });
     if (gqlFiles.length > 0) {
         detected.add('graphql');
     }

@@ -1,0 +1,78 @@
+name: FixGuard
+description: Find security issues, secrets and bugs, comment on pull requests, and fail only on new problems
+author: Abhinay Kumar
+branding:
+  icon: shield
+  color: green
+
+inputs:
+  path:
+    description: Directory to scan
+    default: '.'
+  fail-on:
+    description: Fail the job when a finding reaches this severity (info, warning, error, critical, none)
+    default: 'error'
+  changed:
+    description: >
+      Which files to report. "auto" = only files the pull request changes (everything on other events),
+      "false" = every file, or a git ref such as "origin/main"
+    default: 'auto'
+  comment:
+    description: Post (and keep updating) a summary comment on the pull request
+    default: 'true'
+  sarif-file:
+    description: Where to write the SARIF report
+    default: 'fixguard.sarif'
+  upload-sarif:
+    description: Upload the SARIF report to GitHub code scanning (needs security-events write permission)
+    default: 'false'
+  token:
+    description: Token used to comment on the pull request
+    default: ${{ github.token }}
+
+outputs:
+  exit-code:
+    description: 0 = passed, 1 = findings at or above fail-on, 2 = FixGuard could not run
+    value: ${{ steps.scan.outputs.exit-code }}
+  findings:
+    description: Number of findings reported
+    value: ${{ steps.scan.outputs.findings }}
+  sarif-file:
+    description: Path of the SARIF report
+    value: ${{ steps.scan.outputs.sarif-file }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up FixGuard
+      shell: bash
+      run: |
+        node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)' \
+          || { echo "::error::FixGuard needs Node.js 18 or newer (add actions/setup-node)"; exit 2; }
+        command -v python3 >/dev/null \
+          || { echo "::error::FixGuard needs Python 3.8 or newer (add actions/setup-python)"; exit 2; }
+        cd "$GITHUB_ACTION_PATH"
+        npm ci --no-audit --no-fund --loglevel=error
+
+    - name: Scan
+      id: scan
+      shell: bash
+      env:
+        INPUT_PATH: ${{ inputs.path }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_CHANGED: ${{ inputs.changed }}
+        INPUT_COMMENT: ${{ inputs.comment }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        GH_TOKEN: ${{ inputs.token }}
+      run: bash "$GITHUB_ACTION_PATH/action/run.sh"
+
+    - name: Upload SARIF
+      if: always() && inputs.upload-sarif == 'true' && steps.scan.outputs.sarif-file != ''
+      uses: github/codeql-action/upload-sarif@v3
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif-file }}
+
+    - name: Result
+      if: always()
+      shell: bash
+      run: exit ${{ steps.scan.outputs.exit-code || 2 }}
