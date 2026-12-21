@@ -11,3 +11,6 @@ export { loadConfig, FixGuardConfig } from './config/config';
 export { detectEnvironment, Environment } from './detection/detector';
 export { Finding, Patch } from './bridge/bridge';
 export { VERSION } from './version';
+export { changedFiles } from './core/git';
+export { createBaseline, readBaseline, writeBaseline, applyBaseline, BASELINE_FILENAME } from './core/baseline';
+export { installHook, uninstallHook } from './cli/hook';

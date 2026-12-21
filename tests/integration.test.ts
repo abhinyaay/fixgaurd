@@ -101,9 +101,12 @@ describe('scan', () => {
         const dir = tempProject({ 'util.py': PY });
         try {
             const result = await runScan(dir, ExecutionMode.SAFE_FIX, { quiet: true });
-            expect(result.patchesApplied).toHaveLength(1);
+            // E711 plus the unused `import os` (F401)
+            expect(result.patchesApplied.map(p => p.rule).sort()).toEqual(['E711', 'F401']);
             expect(result.rolledBack).toBe(false);
-            expect(fs.readFileSync(path.join(dir, 'util.py'), 'utf-8')).toContain('if x is None:');
+            const fixed = fs.readFileSync(path.join(dir, 'util.py'), 'utf-8');
+            expect(fixed).toContain('if x is None:');
+            expect(fixed).not.toContain('import os');
 
             const undo = await rollback(result.runId, { path: dir });
             expect(undo.success).toBe(true);

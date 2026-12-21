@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.3.0
+
+### Added
+- `fixguard baseline`: record current findings in `.fixguard-baseline.json` so scans and CI only report new ones. Findings are matched by file, rule and line text, so they survive code moving. `scan --baseline <file>` / `--no-baseline`.
+- `scan --changed [ref]` and `--staged`: only report files changed since a git ref (branches compare with their merge-base), uncommitted work, or the staged files.
+- `fixguard hook install|uninstall`: a git pre-commit hook that blocks commits with new serious findings in the staged files. Keeps and restores an existing hook.
+- Dockerfile and docker-compose checks: unpinned/`latest` base images, running as root, `curl | sh`, secrets in `ENV`/`ARG`, `ADD` from URLs, privileged containers, mounted Docker socket.
+- Built-in Python rules: unused imports (`F401`, when Ruff is missing), mutable default arguments (`B006`, always), Flask `debug=True` (`B201`), binding to all interfaces (`B104`).
+- Built-in JS rules (when ESLint is missing): unused variables, missing semicolons (only in files that use semicolons), reflected XSS from `req.query/params/body` written to the response.
+- Secret detection: names such as `SECRET_KEY`, `DB_PASSWORD`, `app.config['SECRET_KEY']`, and `KEY=value` lines in `.env` files. Git-ignored `.env` files are skipped (that is where secrets belong); values that are just environment variable names are not reported.
+- Security fixes (guided-refactor): `yaml.safe_load`, re-enable TLS verification, Flask debug from `FLASK_DEBUG`.
+- Node's built-in test runner (`node --test`) is detected and its results parsed.
+- Quiet and CI output list the findings that caused a non-zero exit.
+
+### Fixed
+- Moving a secret to an environment variable mangled upper-case names (`API_KEY` became `A_P_I__K_E_Y`).
+- Python secret fixes produced `os.environ.get(...)` in files without `import os`; they are now only proposed when `os` is imported.
+- The unused-import fix could remove an import that an earlier fix in the same run had started using (caught by verification and rolled back; now prevented).
+- Two fixes reported for the same line could be applied to the wrong line; only the first is applied per run.
+- A test command that failed with unreadable output was counted as "0 failed", so a broken suite could look clean.
+- Column numbers from the hardening review were 0-based; all columns are now 1-based.
+- CI: Python 3.9 is not available on the newest Ubuntu runner image; that job now runs on Ubuntu 22.04.
+- Removed unused imports in FixGuard's own Python layer (found and fixed by FixGuard).
+
 ## 0.2.0
 
 ### Fixed

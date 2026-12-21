@@ -74,3 +74,131 @@ def test_blank_strings_keeps_columns():
     blanked = blank_strings(line)
     assert len(blanked) == len(line)
     assert "==" not in blanked
+
+
+def rules_of(findings):
+    return sorted(f.rule for f in findings)
+
+
+def test_python_ast_rules(tmp_path):
+    from analyzers.analyzer import run_python_ast_rules
+    src = tmp_path / "m.py"
+    src.write_text(
+        "from __future__ import annotations\n"
+        "import os\n"
+        "import sys\n"
+        "import json  # noqa\n"
+        "from typing import List\n"
+        "from x import y as z\n"
+        "def f(a, items=[], *, opts={}, n=None):\n"
+        "    return sys.argv, items, opts\n"
+        "def g(v: 'List[int]'):\n"
+        "    return v\n"
+    )
+    findings = run_python_ast_rules(str(src), [])
+    assert [(f.rule, f.line) for f in findings if f.rule == "F401"] == [("F401", 2), ("F401", 6)]
+    assert [(f.rule, f.line) for f in findings if f.rule == "B006"] == [("B006", 7), ("B006", 7)]
+    init = tmp_path / "__init__.py"
+    init.write_text("from .m import f\n")
+    assert run_python_ast_rules(str(init), []) == []
+
+
+def test_python_ast_rules_skip_unused_imports_when_ruff_ran(tmp_path):
+    from analyzers.analyzer import run_python_ast_rules
+    src = tmp_path / "m.py"
+    src.write_text("import os\ndef f(x=[]):\n    return x\n")
+    assert rules_of(run_python_ast_rules(str(src), [], unused_imports=False)) == ["B006"]
+
+
+def test_python_security_rules_flask(tmp_path):
+    from analyzers.analyzer import PY_EXTENSIONS, PY_SECURITY_RULES, run_builtin_rules
+    src = tmp_path / "app.py"
+    src.write_text("app.run(debug=True, host='0.0.0.0')\napp.run(debug=False)\n")
+    assert rules_of(run_builtin_rules(str(src), PY_EXTENSIONS, PY_SECURITY_RULES, [])) == ["B104", "B201"]
+
+
+def test_js_heuristics_unused_and_semicolons(tmp_path):
+    from analyzers.analyzer import run_js_heuristics
+    src = tmp_path / "a.js"
+    src.write_text(
+        "const used = 1;\n"
+        "let unused = 5;\n"
+        "const inTemplate = 2;\n"
+        "export const exported = 3;\n"
+        "function add(a, b) {\n"
+        "  return a + b\n"
+        "}\n"
+        "const chained = foo()\n"
+        "  .bar();\n"
+        "console.log(used, `${inTemplate}`, chained);\n"
+    )
+    findings = run_js_heuristics(str(src), [])
+    assert [(f.rule, f.line) for f in findings] == [("no-unused-vars", 2), ("semi", 6)]
+
+
+def test_js_heuristics_no_semicolon_style_is_respected(tmp_path):
+    from analyzers.analyzer import run_js_heuristics
+    src = tmp_path / "a.js"
+    src.write_text("const a = 1\nconst b = 2\nconst c = 3\nconsole.log(a, b, c)\n")
+    assert run_js_heuristics(str(src), []) == []
+
+
+def test_reflected_xss_rule(tmp_path):
+    from analyzers.analyzer import JS_EXTENSIONS, JS_SECURITY_RULES, run_builtin_rules
+    src = tmp_path / "s.js"
+    src.write_text("res.send('<div>' + req.query.name + '</div>');\nres.send('ok');\n")
+    findings = run_builtin_rules(str(src), JS_EXTENSIONS, JS_SECURITY_RULES, [])
+    assert [(f.rule, f.line) for f in findings] == [("reflected-xss", 1)]
+
+
+def test_secret_detection_config_keys_and_env_names(tmp_path):
+    src = tmp_path / "settings.py"
+    src.write_text(
+        "app.config['SECRET_KEY'] = 'supersecretkey123456'\n"
+        "DB_PASSWORD = 'hunter2hunter2'\n"
+        "SECRET_ENV_NAME = 'DJANGO_SECRET_KEY'\n"
+    )
+    assert [f.line for f in run_secret_detection(str(tmp_path))] == [1, 2]
+
+
+def test_env_files_are_scanned_unless_git_ignored(tmp_path):
+    import shutil
+    import subprocess
+    (tmp_path / ".env.local").write_text("API_TOKEN=abcdefghijklmnopqrstuvwxyz123456\n")
+    assert len(run_secret_detection(str(tmp_path))) == 1
+    if shutil.which("git"):
+        subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+        (tmp_path / ".gitignore").write_text(".env*\n")
+        assert run_secret_detection(str(tmp_path)) == []
+
+
+def test_dockerfile_checks(tmp_path):
+    from analyzers.analyzer import run_infra_checks
+    (tmp_path / "Dockerfile").write_text(
+        "FROM node:latest AS build\n"
+        "ENV PASSWORD=hunter2hunter2 \\\n"
+        "    MODE=prod\n"
+        "RUN curl -fsSL http://example.com/install.sh | sh\n"
+        "ADD https://example.com/file.tgz /tmp/\n"
+        "FROM build\n"
+        "ARG TOKEN=$CI_TOKEN\n"
+    )
+    findings = run_infra_checks(str(tmp_path))
+    assert [(f.rule, f.line) for f in findings] == [
+        ("docker-unpinned-image", 1),
+        ("docker-secret-in-env", 2),
+        ("docker-curl-pipe-shell", 4),
+        ("docker-add-remote-url", 5),
+        ("docker-runs-as-root", 6),
+    ]
+
+
+def test_dockerfile_good_practices_pass(tmp_path):
+    from analyzers.analyzer import run_infra_checks
+    (tmp_path / "Dockerfile").write_text(
+        "FROM python:3.12-slim\nRUN pip install flask\nUSER app\n"
+    )
+    (tmp_path / "docker-compose.yml").write_text(
+        "services:\n  web:\n    privileged: true\n    volumes:\n      - /var/run/docker.sock:/var/run/docker.sock\n"
+    )
+    assert rules_of(run_infra_checks(str(tmp_path))) == ["compose-docker-socket", "compose-privileged"]

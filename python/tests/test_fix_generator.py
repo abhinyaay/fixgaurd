@@ -46,8 +46,8 @@ def test_unused_import_only_removes_single_name_imports(tmp_path):
 
 
 def test_secret_fix_is_language_aware(tmp_path):
-    py = fix(tmp_path, 'apiKey = "abcdefghijklmnopqrstuv"\n', "secret-detection", 1, mode="guided-refactor")
-    assert py["newContent"] == 'apiKey = os.environ.get("API_KEY")\n'
+    py = fix(tmp_path, 'import os\napiKey = "abcdefghijklmnopqrstuv"\n', "secret-detection", 2, mode="guided-refactor")
+    assert py["newContent"] == 'import os\napiKey = os.environ.get("API_KEY")\n'
     js = fix(tmp_path, "const api_key = 'abcdefghijklmnopqrstuv'\n", "secret-detection", 1, mode="guided-refactor", name="a.js")
     assert js["newContent"] == "const api_key = process.env.API_KEY\n"
     assert fix(tmp_path, '{"api_key": "abcdefghijklmnopqrstuv"}\n', "secret-detection", 1, mode="guided-refactor", name="c.json") is None
@@ -71,3 +71,39 @@ def test_fixer_catalog():
     assert catalog["W291"]["auto_fixable"] is True
     assert catalog["eqeqeq"]["auto_fixable"] is False
     assert catalog["sql-injection"]["auto_fixable"] is False
+
+
+def test_secret_fix_needs_import_os_in_python(tmp_path):
+    # Adding the import would shift the line numbers of later fixes
+    assert fix(tmp_path, 'apiKey = "abcdefghijklmnopqrstuv"\n', "secret-detection", 1, mode="guided-refactor") is None
+
+
+def test_env_var_names_keep_upper_snake_case(tmp_path):
+    js = fix(tmp_path, 'const API_KEY = "sk_live_abcdefghijklmnopqrstuv";\n', "secret-detection", 1,
+             mode="guided-refactor", name="a.ts")
+    assert js["newContent"] == "const API_KEY = process.env.API_KEY;\n"
+    py = fix(tmp_path, "import os\napp.config['SECRET_KEY'] = 'supersecretkey123456'\n", "secret-detection", 2,
+             mode="guided-refactor")
+    assert py["newContent"].endswith("app.config['SECRET_KEY'] = os.environ.get(\"SECRET_KEY\")\n")
+
+
+def test_security_fixes(tmp_path):
+    assert fix(tmp_path, "data = yaml.load(f)\n", "B506", 1, mode="guided-refactor")["newContent"] == "data = yaml.safe_load(f)\n"
+    assert fix(tmp_path, "data = yaml.load(f, Loader=yaml.FullLoader)\n", "B506", 1, mode="guided-refactor") is None
+    assert fix(tmp_path, "r = requests.get(u, verify=False)\n", "B501", 1, mode="guided-refactor")["newContent"] == \
+        "r = requests.get(u, verify=True)\n"
+    js = fix(tmp_path, "const agent = new Agent({ rejectUnauthorized: false });\n", "tls-verification-disabled", 1,
+             mode="guided-refactor", name="a.js")
+    assert js["newContent"] == "const agent = new Agent({ rejectUnauthorized: true });\n"
+    flask = fix(tmp_path, "import os\napp.run(debug=True)\n", "B201", 2, mode="guided-refactor")
+    assert flask["newContent"] == 'import os\napp.run(debug=os.environ.get("FLASK_DEBUG") == "1")\n'
+    assert fix(tmp_path, "app.run(debug=True)\n", "B201", 1, mode="guided-refactor") is None
+    # None of these are safe enough for unattended auto-fix
+    assert fix(tmp_path, "data = yaml.load(f)\n", "B506", 1, mode="safe-fix") is None
+
+
+def test_unused_import_fix_rechecks_current_file(tmp_path):
+    # e.g. an env-var fix earlier in the same run added os.environ
+    assert fix(tmp_path, 'import os\nkey = os.environ.get("KEY")\n', "F401", 1) is None
+    assert fix(tmp_path, "import numpy as np\nx = np.zeros(1)\n", "F401", 1) is None
+    assert fix(tmp_path, "import numpy as np\nnumpy = 1\n", "F401", 1)["newContent"] == "numpy = 1\n"

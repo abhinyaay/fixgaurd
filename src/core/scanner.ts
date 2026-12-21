@@ -38,6 +38,8 @@ import { RejectedPatch, RunRecord, saveRun } from './run-store';
 import { TestResult, detectTestFramework, runTests } from '../testing/test-runner';
 import { ReportFormat, renderReport, reportExtension } from '../reporting/reporter';
 import { askPatch, colorizeDiff, isInteractive } from '../cli/prompt';
+import { changedFiles } from './git';
+import { BASELINE_FILENAME, applyBaseline, readBaseline } from './baseline';
 import { VERSION } from '../version';
 
 export interface ScanResult {
@@ -76,6 +78,17 @@ export interface ScanOptions {
     python?: string;
     /** Skip running the project's test suite during verification */
     noTests?: boolean;
+    /** Only report findings in files changed since this git ref (true = HEAD, i.e. uncommitted work) */
+    changed?: string | boolean;
+    /** With `changed`: only files staged for commit */
+    staged?: boolean;
+    /**
+     * Baseline of known findings to hide (observe / CI modes). Default: use
+     * .fixguard-baseline.json when it exists; false = never.
+     */
+    baseline?: string | false;
+    /** Print nothing at all (used by `fixguard baseline`) */
+    silent?: boolean;
 }
 
 const MAX_FINDINGS_SHOWN = 40;
@@ -126,6 +139,7 @@ export async function analyzeTarget(
         collect(`Security scan (${family})`, await bridge.analyze({ file: targetPath, language: family, analyzerType: 'security', ignore }));
     }
     collect('Secret detection', await bridge.analyze({ file: targetPath, language: 'any', analyzerType: 'secrets', ignore }));
+    collect('Dockerfile / compose checks', await bridge.analyze({ file: targetPath, language: 'any', analyzerType: 'infra', ignore }));
 
     const hardening = await bridge.analyzeSecurityHardening(targetPath, ignore);
     collect('Security hardening', {
@@ -160,7 +174,7 @@ export async function runScan(
     const runTestsEnabled = config.runTests && !options.noTests;
 
     const reportToStdout = !!options.format && (!options.output || options.output === '-');
-    const quiet = !!options.quiet || reportToStdout;
+    const quiet = !!options.quiet || !!options.silent || reportToStdout;
     const say = (message = '') => { if (!quiet) process.stdout.write(message + '\n'); };
 
     const runId = logger.startRun(baseDir);
@@ -182,6 +196,8 @@ export async function runScan(
     let tools: ToolStatus | undefined;
     let toolsUsed: string[] = [];
     let suppressedCount = 0;
+    let baselinedCount = 0;
+    let changedScope: RunRecord['changedScope'];
     let verification: RunRecord['verification'];
     let baselineTests: TestResult | undefined;
     const testFramework = detectTestFramework(baseDir);
@@ -237,12 +253,29 @@ export async function runScan(
             disabledRules: config.disabledRules
         });
         suppressedCount = filtered.suppressed;
-        result.findings = sortFindings(filtered.kept);
+        let kept = filtered.kept;
+
+        if (options.changed || options.staged) {
+            const ref = typeof options.changed === 'string' ? options.changed : undefined;
+            const changed = new Set(changedFiles(baseDir, { ref, staged: options.staged }).map(realPath));
+            kept = kept.filter(f => !!f.file && changed.has(realPath(f.file)));
+            changedScope = { ref: options.staged ? 'staged' : ref || 'HEAD', files: changed.size };
+        }
+
+        const baselinePath = resolveBaselinePath(baseDir, options.baseline);
+        if (baselinePath && !capabilities.canAutoFix && !capabilities.canRefactor) {
+            const { fresh, known } = applyBaseline(kept, readBaseline(baselinePath), baseDir);
+            kept = fresh;
+            baselinedCount = known.length;
+        }
+        result.findings = sortFindings(kept);
         const securityFindings = result.findings.filter(isSecurityFinding);
         result.securityHardening.checked = Array.from(new Set(
             result.findings.filter(f => f.category === 'security-hardening').map(f => f.rule)
         ));
         spinner.succeed(`Analysis complete: ${result.findings.length} findings (${securityFindings.length} security)` +
+            (changedScope ? chalk.gray(` - limited to ${changedScope.files} changed file(s)`) : '') +
+            (baselinedCount ? chalk.gray(` - ${baselinedCount} known (baseline)`) : '') +
             (suppressedCount ? chalk.gray(` - ${suppressedCount} suppressed`) : ''));
         logger.logSecurityFindings(securityFindings);
         logger.info('Findings', { count: result.findings.length, findings: result.findings });
@@ -270,14 +303,20 @@ export async function runScan(
                 const wasSpinning = spinner.isSpinning;
                 spinner.start('Running tests before applying fixes (baseline)...');
                 baselineTests = await runTests(baseDir, testFramework);
-                spinner.info(`Baseline tests: ${baselineTests.passed_count} passed, ${baselineTests.failed} failed`);
+                spinner.info(baselineTests.total === 0 && baselineTests.passed
+                    ? 'Baseline tests: the test command succeeded but reported no test counts'
+                    : `Baseline tests: ${baselineTests.passed_count} passed, ${baselineTests.failed} failed`);
                 if (wasSpinning) spinner.start('Generating fixes...');
             };
 
             for (const [file, fileFindings] of byFile) {
                 // Bottom-up so each fix leaves the line numbers above it valid
                 const ordered = [...fileFindings].sort((a, b) => b.line - a.line);
+                // Once a line has been rewritten (or deleted) the other findings
+                // reported for it no longer describe the file: leave them for the next run.
+                const touchedLines = new Set<number>();
                 for (const finding of ordered) {
+                    if (touchedLines.has(finding.line)) continue;
                     const fixResult = await bridge.generateFix({
                         file,
                         finding,
@@ -315,6 +354,7 @@ export async function runScan(
                     try {
                         await ensureBaselineTests();
                         await applyPatches([patch], runId);
+                        touchedLines.add(finding.line);
                         result.patchesApplied.push(patch);
                         if (isSecurityFinding(finding)) result.securityHardening.applied.push(finding.rule);
                         if (!interactive) spinner.clear();
@@ -413,6 +453,8 @@ export async function runScan(
         warnings: result.warnings,
         findings: result.findings.map(f => ({ ...f, file: relativeTo(baseDir, f.file) })),
         suppressedCount,
+        baselinedCount,
+        changedScope,
         patchesApplied: result.patchesApplied.map(p => relativePatch(p, baseDir, false)),
         patchesProposed: result.patchesProposed.map(p => relativePatch(p, baseDir, false)),
         patchesRejected: rejected.map(r => ({ patch: relativePatch(r.patch, baseDir, false), reason: r.reason })),
@@ -448,13 +490,39 @@ export async function runScan(
 
     if (!quiet) {
         printSummary(record, result, say);
-    } else if (options.quiet && !reportToStdout) {
+    } else if (options.quiet && !options.silent && !reportToStdout && result.exitCode !== 2) {
         const counts = countBySeverity(result.findings);
         process.stdout.write(`${result.findings.length} findings (critical ${counts.critical}, error ${counts.error}, ` +
             `warning ${counts.warning}, info ${counts.info}) - run ${runId}\n`);
+        // Say what failed the run, so a blocked commit or CI job is actionable
+        const blocking = result.findings.filter(f => meetsThreshold(f.severity, failOn));
+        for (const f of blocking.slice(0, 20)) {
+            process.stdout.write(`  ${relativeTo(baseDir, f.file)}:${f.line}:${f.column || 1}  ${f.severity}  ${f.message} [${f.rule}]\n`);
+        }
+        if (blocking.length > 20) process.stdout.write(`  … ${blocking.length - 20} more\n`);
     }
 
     return result;
+}
+
+function realPath(file: string): string {
+    try {
+        return fs.realpathSync(file);
+    } catch {
+        return path.resolve(file);
+    }
+}
+
+/** The baseline file to use, or null. An explicit path must exist. */
+export function resolveBaselinePath(baseDir: string, option: string | false | undefined): string | null {
+    if (option === false) return null;
+    if (typeof option === 'string') {
+        const explicit = path.resolve(option);
+        if (!fs.existsSync(explicit)) throw new Error(`Baseline file not found: ${explicit}`);
+        return explicit;
+    }
+    const auto = path.join(baseDir, BASELINE_FILENAME);
+    return fs.existsSync(auto) ? auto : null;
 }
 
 function relativePatch(patch: Patch, baseDir: string, keepContent: boolean): Patch {
@@ -506,6 +574,9 @@ function printSummary(record: RunRecord, result: ScanResult, say: (m?: string) =
         `${chalk.yellow(`${counts.warning} warning`)}, ${chalk.blue(`${counts.info} info`)})`);
     if (result.patchesApplied.length || result.patchesProposed.length || result.patchesRejected.length) {
         say(chalk.gray(`   Patches:  ${result.patchesApplied.length} applied, ${result.patchesProposed.length} proposed, ${result.patchesRejected.length} rejected`));
+    }
+    if (record.baselinedCount) {
+        say(chalk.gray(`   Baseline: ${record.baselinedCount} known finding(s) hidden (--no-baseline shows them)`));
     }
     if (record.toolsUsed.length) say(chalk.gray(`   Tools:    ${record.toolsUsed.join(', ')}`));
     say(chalk.gray(`   Duration: ${(record.durationMs / 1000).toFixed(1)}s`));

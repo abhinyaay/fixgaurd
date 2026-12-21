@@ -29,6 +29,10 @@ export interface RunRecord {
     /** Findings with paths relative to baseDir */
     findings: Finding[];
     suppressedCount: number;
+    /** Findings hidden because they are in the baseline */
+    baselinedCount?: number;
+    /** Set when the scan was limited to changed files */
+    changedScope?: { ref: string; files: number };
     patchesApplied: Patch[];
     patchesProposed: Patch[];
     patchesRejected: RejectedPatch[];

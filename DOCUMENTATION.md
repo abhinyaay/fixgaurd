@@ -106,6 +106,8 @@ fixguard doctor .
 | `doctor [path]` | Check installed tools |
 | `init [path]` | Create a configuration file |
 | `rules` | List fixable rules |
+| `baseline [path]` | Record current findings so only new ones are reported |
+| `hook install\|uninstall` | Git pre-commit hook that scans staged files |
 
 ### `fixguard scan`
 
@@ -131,6 +133,10 @@ fixguard scan . --ci --format sarif > fixguard.sarif
 | `--fail-on <sev>` | Exit 1 when a finding reaches info/warning/error/critical (`none` to disable) | `error` in ci, otherwise `none` |
 | `-y, --yes` | guided-refactor: apply every approved proposal without asking | off |
 | `--no-tests` | Do not run the test suite during verification | tests run |
+| `--changed [ref]` | Only report files changed since `ref` (no ref: uncommitted and untracked files; a branch: changes since its merge-base) | all files |
+| `--staged` | Only report files staged for commit | off |
+| `--baseline <file>` | Hide findings recorded in this baseline | `.fixguard-baseline.json` if present |
+| `--no-baseline` | Show every finding, ignoring the baseline | off |
 | `--python <path>` | Python interpreter | `python3` |
 | `-v, --verbose` | Show every finding plus recommendations | first 40 |
 | `-q, --quiet` | One-line summary only | off |
@@ -228,6 +234,29 @@ fixguard rollback latest --force      # also restore files edited after the run
 
 Rollback restores only the files the run changed (and deletes files it created). Your other uncommitted work is never touched. If you edited a file after the run, rollback stops and names it unless you pass `--force`.
 
+### `fixguard baseline`
+
+```bash
+fixguard baseline .                          # writes .fixguard-baseline.json
+fixguard baseline . --output ci/baseline.json
+fixguard scan . --ci                         # now fails only on new findings
+fixguard scan . --no-baseline                # see everything again
+```
+
+A baseline records each finding by file, rule and the text of the offending line (not the line number), so known issues stay hidden when code moves around, and a new copy of the same problem still shows up. Secrets themselves are never written to the file. Baselines apply in `observe` and `ci` mode; fixing modes always see every finding. Commit the file and re-run `fixguard baseline` after cleaning issues up.
+
+### `fixguard hook`
+
+```bash
+fixguard hook install                    # blocks commits with staged error/critical findings
+fixguard hook install --fail-on warning  # stricter
+fixguard hook install --force            # replace an existing pre-commit hook (kept as pre-commit.fixguard-backup)
+fixguard hook uninstall                  # removes it and restores the previous hook
+git commit --no-verify                   # skip the check once
+```
+
+The hook runs `fixguard scan <path> --changed --staged --ci -q` (falling back to `npx --no-install fixguard`), so only the files in the commit are checked and the baseline is honoured. Honours `core.hooksPath`.
+
 ### `fixguard apply`, `history`, `doctor`, `init`, `rules`
 
 ```bash
@@ -246,12 +275,12 @@ fixguard rules                 # what can be fixed and in which mode
 
 | Language | Static Analysis | Security Scan | Fix Templates |
 |----------|-----------------|---------------|---------------|
-| TypeScript | ✅ ESLint | ✅ Secrets | ✅ 15+ rules |
-| JavaScript | ✅ ESLint | ✅ Secrets | ✅ 15+ rules |
-| Python | ✅ Ruff | ✅ Bandit | ✅ 10+ rules |
-| Go | ✅ | ✅ | 🔜 |
-| Rust | ✅ | ✅ | 🔜 |
-| Java | ✅ | ✅ | 🔜 |
+| TypeScript / JavaScript | ESLint, or built-in rules (incl. unused variables, missing semicolons) | `npm audit`, built-in rules, secrets, hardening | ✅ |
+| Python | Ruff, or built-in rules (incl. unused imports); mutable default arguments always | Bandit or built-in rules, secrets, hardening | ✅ |
+| Dockerfile / docker-compose | – | Built-in infrastructure checks | – |
+| Go, Rust, Java, Ruby, PHP, Terraform, config files | – | Secret detection | – |
+
+Built-in security rules include: `eval`/`new Function`, command injection, reflected XSS (`res.send(... req.query ...)`), `innerHTML`, SQL built from strings, pickle, `yaml.load`, `shell=True`, disabled TLS verification, weak hashes, Flask `debug=True`, binding to `0.0.0.0`, and `.env` files with secrets that git does not ignore.
 
 ### Security Hardening (OWASP-Compliant)
 
@@ -279,8 +308,11 @@ fixguard rules                 # what can be fixed and in which mode
 - `W291` - Remove trailing whitespace
 - `W292` - Add newline at end of file
 
-**Security:**
-- `secret-detection` - Move secrets to environment variables
+**Security (proposed in guided-refactor mode, never auto-applied):**
+- `secret-detection` - Move secrets to environment variables (Python: only when `os` is already imported)
+- `B506` - `yaml.load` → `yaml.safe_load`
+- `B501` / `tls-verification-disabled` - Re-enable TLS certificate verification
+- `B201` - Read Flask debug mode from `FLASK_DEBUG` instead of hardcoding `debug=True`
 
 ---
 
@@ -448,6 +480,15 @@ jobs:
         if: always()
         with:
           sarif_file: fixguard.sarif
+```
+
+To fail pull requests only on files they change, check out full history and pass the base branch:
+
+```yaml
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: fixguard scan . --ci --changed origin/${{ github.base_ref }}
 ```
 
 ### GitLab CI

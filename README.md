@@ -8,9 +8,12 @@ A verifiable, local-first CLI for safe code evolution: find issues, fix the low-
 
 - 🔍 **Works out of the box** – JavaScript, TypeScript and Python. Uses ESLint, Ruff, Bandit and `npm audit` when installed, and falls back to built-in rules when they are not, so a scan is never silently empty.
 - 🔑 **Secret detection** – AWS, GitHub, OpenAI, Anthropic, Groq, Slack, Stripe and Google keys, private keys and hardcoded passwords. Secrets are never printed.
-- 🛡️ **Security hardening review** – SQL injection, XSS, command injection, missing input validation and rate limiting, mapped to CWE and OWASP Top 10 (2021).
+- 🛡️ **Security hardening review** – SQL injection, XSS (stored and reflected), command injection, unsafe deserialization, disabled TLS checks, Flask debug mode, missing input validation and rate limiting, mapped to CWE and OWASP Top 10 (2021).
+- 🐳 **Dockerfile and compose checks** – unpinned base images, containers running as root, `curl | sh`, secrets baked in with `ENV`/`ARG`, privileged containers and mounted Docker sockets.
 - 🔧 **Safe auto-fix** – only high-confidence, behaviour-preserving fixes are applied automatically; everything else is proposed for review.
-- ✅ **Verified changes** – after fixing, FixGuard re-runs the analysis and your test suite (Jest, Vitest, Mocha, pytest, `go test`, `npm test`). If anything got worse, every change is rolled back automatically.
+- ✅ **Verified changes** – after fixing, FixGuard re-runs the analysis and your test suite (Jest, Vitest, Mocha, pytest, `node --test`, `go test`, `npm test`). If anything got worse, every change is rolled back automatically.
+- 📌 **Baselines** – adopt FixGuard on an existing codebase: `fixguard baseline` records today's findings so scans and CI only report new ones.
+- 🎯 **Changed files only** – `scan --changed` (uncommitted work), `--changed main` (this branch) or `--staged`, and a one-command git pre-commit hook.
 - ⏪ **Exact rollback** – each modified file is backed up before it is touched. `fixguard rollback latest` restores them without touching any of your other uncommitted work.
 - 📊 **Reports** – Markdown, self-contained HTML, JSON and SARIF 2.1.0 (GitHub code scanning).
 - 🔮 **AI heal loop (optional)** – runs your tests and asks a local (Ollama) or cloud model to fix the code under a failing test, keeping a change only if tests improve.
@@ -50,6 +53,14 @@ fixguard report . --format html   # open .fixguard/reports/<run>.html
 fixguard rollback latest          # undo the last run that changed files
 ```
 
+Adopting it on an existing project:
+
+```bash
+fixguard baseline .               # record current findings in .fixguard-baseline.json (commit it)
+fixguard hook install             # block commits that add new error/critical findings
+fixguard scan . --changed main    # only what this branch changed
+```
+
 ## Commands
 
 | Command | Description |
@@ -63,6 +74,8 @@ fixguard rollback latest          # undo the last run that changed files
 | `doctor [path]` | Check Node, Python, linters, git and AI providers |
 | `init [path]` | Create `.fixguardrc.json` and add `.fixguard/` to `.gitignore` |
 | `rules` | List the rules FixGuard can fix and how |
+| `baseline [path]` | Record current findings so later scans report only new ones (`--output`) |
+| `hook install\|uninstall [path]` | Git pre-commit hook that scans staged files (`--fail-on`, `--force`) |
 
 Useful `scan` options:
 
@@ -72,6 +85,9 @@ Useful `scan` options:
 | `--fail-on <severity>` | Exit 1 when a finding reaches `info`, `warning`, `error`, `critical` (or `none`) |
 | `-y, --yes` | guided-refactor: apply every approved proposal without asking |
 | `--no-tests` | Skip running the test suite during verification |
+| `--changed [ref]` | Only report files changed since `ref` (default: uncommitted changes; branches use their merge-base) |
+| `--staged` | Only report files staged for commit |
+| `--baseline <file>` / `--no-baseline` | Use a specific baseline / show everything (default: `.fixguard-baseline.json` if present, in observe and CI modes) |
 | `--python <path>` | Python interpreter to use |
 | `-v` / `-q` | Show every finding / print only a one-line summary |
 
@@ -118,6 +134,17 @@ eval(trustedCode);
   with:
     sarif_file: fixguard.sarif
 ```
+
+Only fail pull requests on what they change, and keep known issues out of the way:
+
+```yaml
+- uses: actions/checkout@v4
+  with:
+    fetch-depth: 0                # --changed needs the base branch
+- run: fixguard scan . --ci --changed origin/${{ github.base_ref }}
+```
+
+In `--quiet` / CI output, the findings that caused a failure are listed with `file:line:column`.
 
 Exit codes: `0` success, `1` findings at or above the threshold (or a fix failed verification), `2` FixGuard itself failed.
 

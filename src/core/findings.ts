@@ -11,7 +11,8 @@ import { severityRank } from './severity';
 
 /** Make every finding's file absolute (resolved against `cwd`). */
 export function normalizePaths(findings: Finding[], fallbackFile: string, cwd = process.cwd()): Finding[] {
-    return findings.map(f => ({ ...f, file: path.resolve(cwd, f.file || fallbackFile) }));
+    // Columns are 1-based everywhere; some analyzers report 0 for "whole line"
+    return findings.map(f => ({ ...f, file: path.resolve(cwd, f.file || fallbackFile), column: Math.max(1, Number(f.column) || 1) }));
 }
 
 export function findingKey(f: Finding): string {

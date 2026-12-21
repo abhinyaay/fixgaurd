@@ -24,7 +24,7 @@ export interface PythonCallResult<T = unknown> {
 export interface AnalysisRequest {
     file: string;
     language: string;
-    analyzerType: 'static' | 'security' | 'secrets';
+    analyzerType: 'static' | 'security' | 'secrets' | 'infra';
     ignore?: string[];
 }
 

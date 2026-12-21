@@ -13,7 +13,9 @@ import difflib
 import fnmatch
 import hashlib
 import os
+import re
 import shutil
+import subprocess
 from typing import Iterable, Iterator
 
 # Directories that are never worth scanning: dependencies, build output,
@@ -135,3 +137,25 @@ def local_node_bin(start: str, name: str) -> str | None:
         if parent == current:
             return None
         current = parent
+
+
+def env_var_name(identifier: str) -> str:
+    """Turn ``apiKey`` / ``api_key`` / ``API_KEY`` into ``API_KEY``."""
+    name = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", identifier)
+    name = re.sub(r"[^A-Za-z0-9]+", "_", name).strip("_")
+    return name.upper() or "SECRET"
+
+
+def git_ignored(path: str) -> bool:
+    """True when ``path`` is inside a git work tree and git ignores it."""
+    if not tool_available("git"):
+        return False
+    directory = os.path.dirname(os.path.abspath(path))
+    try:
+        result = subprocess.run(
+            ["git", "check-ignore", "-q", os.path.abspath(path)],
+            cwd=directory, capture_output=True, timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0

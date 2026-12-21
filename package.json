@@ -1,6 +1,6 @@
 {
   "name": "fixguard",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "AI-powered CLI for code analysis, security hardening, and auto-fixing with instant rollback",
   "main": "dist/index.js",
   "bin": {

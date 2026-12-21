@@ -12,6 +12,8 @@
  *   doctor [path]         Check installed tools
  *   init [path]           Create a configuration file
  *   rules                 List the rules FixGuard can fix automatically
+ *   baseline [path]       Record current findings so later scans only show new ones
+ *   hook install|uninstall  Git pre-commit hook that scans staged files
  */
 
 import * as fs from 'fs';
@@ -32,6 +34,10 @@ import { parseSeverity } from '../core/severity';
 import { parseProvider } from '../ai/ai-provider';
 import { getPythonBridge } from '../bridge/bridge';
 import { runDoctor } from './doctor';
+import { installHook, uninstallHook } from './hook';
+import { BASELINE_FILENAME, createBaseline, writeBaseline } from '../core/baseline';
+import { baseDirFor } from '../snapshots/snapshot';
+import { countBySeverity } from '../core/findings';
 import { VERSION } from '../version';
 
 function fail(error: unknown, action: string): never {
@@ -62,6 +68,10 @@ export function buildProgram(): Command {
         .option('-y, --yes', 'guided-refactor: apply every approved proposal without asking')
         .option('--no-tests', 'Do not run the test suite when verifying fixes')
         .option('--python <path>', 'Python interpreter for the analysis layer')
+        .option('--changed [ref]', 'Only report files changed since a git ref (default: uncommitted changes)')
+        .option('--staged', 'Only report files staged for commit')
+        .option('--baseline <file>', `Hide findings recorded in a baseline (default: ${BASELINE_FILENAME} if present)`)
+        .option('--no-baseline', 'Show every finding, even ones in the baseline')
         .option('-v, --verbose', 'Show every finding and recommendations')
         .option('-q, --quiet', 'Only print a one-line summary')
         .action(async (targetPath: string, options) => {
@@ -92,7 +102,10 @@ export function buildProgram(): Command {
                     failOn: options.failOn ? parseSeverity(options.failOn) : undefined,
                     yes: options.yes,
                     python: options.python,
-                    noTests: options.tests === false
+                    noTests: options.tests === false,
+                    changed: options.changed,
+                    staged: options.staged,
+                    baseline: options.baseline === true ? undefined : options.baseline
                 });
 
                 process.exit(result.exitCode);
@@ -299,6 +312,68 @@ export function buildProgram(): Command {
                 console.log(`  ${rule.rule.padEnd(36)}${rule.confidence.toFixed(2).padStart(10)}  ${how.padEnd(20)}  ${chalk.gray(rule.description)}`);
             }
             console.log('');
+        });
+
+    // Baseline command
+    program
+        .command('baseline [path]')
+        .description(`Record the current findings in ${BASELINE_FILENAME} so later scans only report new ones`)
+        .option('--config <path>', 'Path to configuration file')
+        .option('--output <file>', 'Where to write the baseline')
+        .option('--python <path>', 'Python interpreter for the analysis layer')
+        .action(async (targetPath: string | undefined, options) => {
+            try {
+                const target = path.resolve(targetPath || '.');
+                const result = await runScan(target, ExecutionMode.OBSERVE, {
+                    configPath: options.config, python: options.python, silent: true, baseline: false, noTests: true
+                });
+                if (result.exitCode === 2) {
+                    fail(new Error(result.warnings.find(w => w.startsWith('Scan failed')) || 'scan failed'), 'Baseline');
+                }
+                const baseDir = baseDirFor(target);
+                const file = path.resolve(options.output || path.join(baseDir, BASELINE_FILENAME));
+                writeBaseline(file, createBaseline(result.findings, baseDir));
+                const counts = countBySeverity(result.findings);
+                console.log(chalk.green(`✓ Baseline written to ${path.relative(process.cwd(), file) || file}`));
+                console.log(chalk.gray(`   ${result.findings.length} known finding(s): ${counts.critical} critical, ${counts.error} error, ` +
+                    `${counts.warning} warning, ${counts.info} info`));
+                console.log(chalk.gray('   Commit this file. `fixguard scan` and CI now report only new findings.'));
+            } catch (error) {
+                fail(error, 'Baseline');
+            }
+        });
+
+    // Hook command
+    const hook = program
+        .command('hook')
+        .description('Manage the git pre-commit hook that scans staged files');
+    hook
+        .command('install [path]')
+        .description('Install a pre-commit hook that blocks commits with new serious findings')
+        .option('--fail-on <severity>', 'Block the commit at this severity', 'error')
+        .option('--force', 'Replace an existing pre-commit hook (a backup is kept)')
+        .action((targetPath: string | undefined, options) => {
+            try {
+                const result = installHook(targetPath || '.', { force: options.force, failOn: parseSeverity(options.failOn) });
+                console.log(chalk.green(`✓ Pre-commit hook ${result.action}: ${result.hookPath}`));
+                if (result.backupPath) console.log(chalk.gray(`   Previous hook saved as ${result.backupPath}`));
+                console.log(chalk.gray(`   Commits with staged findings at "${options.failOn}" or above are blocked. Skip once: git commit --no-verify`));
+            } catch (error) {
+                fail(error, 'Hook install');
+            }
+        });
+    hook
+        .command('uninstall [path]')
+        .description('Remove the FixGuard pre-commit hook')
+        .action((targetPath: string | undefined) => {
+            try {
+                const result = uninstallHook(targetPath || '.');
+                if (result.action === 'none') console.log(chalk.gray('No FixGuard pre-commit hook installed.'));
+                else if (result.action === 'restored') console.log(chalk.green(`✓ Removed FixGuard hook and restored the previous one: ${result.hookPath}`));
+                else console.log(chalk.green(`✓ Removed ${result.hookPath}`));
+            } catch (error) {
+                fail(error, 'Hook uninstall');
+            }
         });
 
     return program;

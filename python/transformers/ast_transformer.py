@@ -6,8 +6,6 @@ Uses tree-sitter for parsing and transforming code across languages.
 
 from __future__ import annotations
 
-from typing import Any
-
 
 def transform(file: str, content: str, transform_type: str, options: dict = None) -> str:
     """

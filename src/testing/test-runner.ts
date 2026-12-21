@@ -5,6 +5,7 @@
  * - Jest, Vitest, Mocha (JSON reporters)
  * - pytest
  * - go test (-json)
+ * - Node's built-in runner (node --test, spec or TAP output)
  * - any `npm test` script (generic parsing)
  */
 
@@ -34,7 +35,7 @@ export interface TestFailure {
     stackTrace?: string;
 }
 
-export type TestFramework = 'jest' | 'mocha' | 'vitest' | 'pytest' | 'gotest' | 'npm' | 'unknown';
+export type TestFramework = 'jest' | 'mocha' | 'vitest' | 'pytest' | 'gotest' | 'nodetest' | 'npm' | 'unknown';
 
 const JEST_RESULTS_FILE = path.join('.fixguard', 'test-results.json');
 const DEFAULT_TEST_TIMEOUT_MS = 15 * 60 * 1000;
@@ -81,7 +82,9 @@ export function detectTestFramework(targetPath: string): TestFramework {
         return 'gotest';
     }
 
-    if (pkg && hasNpmTestScript(targetPath)) return 'npm';
+    if (pkg && hasNpmTestScript(targetPath)) {
+        return /\bnode\b[^&|;]*--test\b/.test(String(pkg.scripts?.test)) ? 'nodetest' : 'npm';
+    }
 
     return 'unknown';
 }
@@ -232,6 +235,8 @@ export function parseTestOutput(rawStdout: string, rawStderr: string, exitCode: 
                 return parsePytestOutput(stdout, stderr, exitCode, base);
             case 'gotest':
                 return parseGoTestOutput(stdout, stderr, exitCode, base);
+            case 'nodetest':
+                return parseNodeTestOutput(stdout, stderr, exitCode, base);
             default:
                 return parseGenericOutput(stdout, stderr, exitCode, base);
         }
@@ -385,6 +390,42 @@ export function parseGoTestOutput(stdout: string, stderr: string, exitCode: numb
 }
 
 /**
+ * Parse Node's built-in test runner (`node --test`): the spec reporter's
+ * "ℹ pass 3" summary or the TAP reporter's "# pass 3".
+ */
+export function parseNodeTestOutput(stdout: string, stderr: string, exitCode: number, base: TestResult): TestResult {
+    const combined = stdout + '\n' + stderr;
+    const count = (name: string): number | undefined => {
+        const match = combined.match(new RegExp(`^\\s*(?:ℹ|#)\\s*${name}\\s+(\\d+)\\s*$`, 'm'));
+        return match ? parseInt(match[1], 10) : undefined;
+    };
+    const pass = count('pass');
+    const fail = count('fail');
+    if (pass === undefined && fail === undefined) {
+        return parseGenericOutput(stdout, stderr, exitCode, base);
+    }
+    base.passed_count = pass ?? 0;
+    base.failed = fail ?? 0;
+    base.skipped = (count('skipped') ?? 0) + (count('todo') ?? 0);
+    base.total = count('tests') ?? base.passed_count + base.failed + base.skipped;
+    base.passed = exitCode === 0 && base.failed === 0;
+
+    // Spec reporter lists "✖ name (12ms)" under "failing tests"; TAP uses "not ok 1 - name"
+    const failing = combined.split('✖ failing tests:')[1] ?? combined;
+    const names = new Set<string>();
+    for (const match of failing.matchAll(/^\s*✖ (.+?)(?: \([\d.]+m?s\))?\s*$/gm)) names.add(match[1]);
+    for (const match of combined.matchAll(/^\s*not ok \d+ - (.+)$/gm)) names.add(match[1].trim());
+    for (const name of names) {
+        if (name === 'failing tests:') continue;
+        base.failures.push({ testName: name, file: '', error: 'Test failed' });
+    }
+    if (!base.passed && base.failures.length === 0) {
+        base.failures.push({ testName: 'node --test', file: '', error: combined.slice(-1000) });
+    }
+    return base;
+}
+
+/**
  * Generic output parser (fallback)
  */
 export function parseGenericOutput(stdout: string, stderr: string, exitCode: number, base: TestResult): TestResult {
@@ -398,6 +439,9 @@ export function parseGenericOutput(stdout: string, stderr: string, exitCode: num
     if (passMatch) base.passed_count = parseInt(passMatch[1], 10);
     if (failMatch) base.failed = parseInt(failMatch[1], 10);
 
+    // A failing run we could not count still counts as (at least) one failure,
+    // so it can never look like a clean "0 failed" baseline.
+    if (exitCode !== 0 && base.failed === 0) base.failed = 1;
     base.total = base.passed_count + base.failed;
 
     if (exitCode !== 0 && base.failures.length === 0) {

@@ -10,6 +10,7 @@ dependency-free rules runs instead so a scan is never silently empty.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -20,6 +21,7 @@ from dataclasses import asdict, dataclass
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from common import (  # noqa: E402
+    git_ignored,
     iter_files,
     local_node_bin,
     read_lines,
@@ -74,7 +76,8 @@ def analyze(file: str, language: str, analyzerType: str, ignore: list | None = N
     Args:
         file: Path to analyze
         language: Programming language (typescript, javascript, python, ...)
-        analyzerType: 'static', 'security' or 'secrets' (language-independent)
+        analyzerType: 'static', 'security', 'secrets' or 'infra'
+            (the last two are language-independent)
         ignore: optional glob patterns to skip
 
     Returns:
@@ -87,6 +90,8 @@ def analyze(file: str, language: str, analyzerType: str, ignore: list | None = N
         findings = run_security_analysis(file, language, ignore)
     elif analyzerType == "secrets":
         findings = run_secret_detection(file, ignore)
+    elif analyzerType == "infra":
+        findings = run_infra_checks(file, ignore)
     else:
         raise ValueError(f"Unknown analyzerType: {analyzerType}")
     return [asdict(f) for f in findings]
@@ -99,10 +104,15 @@ def analyze(file: str, language: str, analyzerType: str, ignore: list | None = N
 def run_static_analysis(file: str, language: str, ignore: list) -> list[Finding]:
     if language in ("typescript", "javascript"):
         findings, ok = run_eslint(file)
-        return findings if ok else run_builtin_rules(file, JS_EXTENSIONS, JS_LINT_RULES, ignore)
+        if ok:
+            return findings
+        return run_builtin_rules(file, JS_EXTENSIONS, JS_LINT_RULES, ignore) + run_js_heuristics(file, ignore)
     if language == "python":
         findings, ok = run_ruff(file)
-        return findings if ok else run_builtin_rules(file, PY_EXTENSIONS, PY_LINT_RULES, ignore, check_final_newline=True)
+        if not ok:
+            findings = run_builtin_rules(file, PY_EXTENSIONS, PY_LINT_RULES, ignore, check_final_newline=True)
+        # Ruff's default rule set has no mutable-default check, so this always runs
+        return findings + run_python_ast_rules(file, ignore, unused_imports=not ok)
     return []
 
 
@@ -293,6 +303,8 @@ JS_SECURITY_RULES = [
      "Math.random() is not cryptographically secure", "security", "CWE-338", "A02:2021"),
     ("tls-verification-disabled", r"rejectUnauthorized\s*:\s*false|NODE_TLS_REJECT_UNAUTHORIZED\s*=\s*['\"]?0", "error",
      "TLS certificate verification is disabled", "security", "CWE-295", "A02:2021"),
+    ("reflected-xss", r"\bres\.(send|write|end)\s*\(.*\breq\.(query|params|body)\b", "error",
+     "Request data is written straight into the response (reflected XSS)", "security", "CWE-79", "A03:2021"),
 ]
 
 PY_LINT_RULES = [
@@ -319,6 +331,10 @@ PY_SECURITY_RULES = [
      "TLS certificate verification is disabled", "security", "CWE-295", "A02:2021"),
     ("B324", r"hashlib\.(md5|sha1)\s*\(", "info",
      "Weak hash function (fine for checksums, not for passwords)", "security", "CWE-327", "A02:2021"),
+    ("B201", r"\.run\s*\(.*\bdebug\s*=\s*True\b", "error",
+     "App runs with debug=True (exposes an interactive debugger)", "security", "CWE-94", "A05:2021"),
+    ("B104", r"\bhost\s*=\s*['\"]0\.0\.0\.0['\"]", "warning",
+     "Server binds to all network interfaces", "security", "CWE-605", "A05:2021"),
 ]
 
 
@@ -392,14 +408,20 @@ SECRET_PATTERNS = [
     (r"\bxox[abpors]-[A-Za-z0-9-]{10,}", "Slack Token"),
     (r"\b(?:sk|rk)_live_[A-Za-z0-9]{20,}", "Stripe Live Key"),
     (r"\bAIza[0-9A-Za-z_\-]{35}\b", "Google API Key"),
-    (r"(?i)\b(api[_-]?key|apikey|access[_-]?token|auth[_-]?token)\b[\"']?\s*[:=]\s*[\"']([A-Za-z0-9_\-]{20,})[\"']", "API Key"),
-    (r"(?i)\b(secret|password|passwd|pwd)\b[\"']?\s*[:=]\s*[\"']([^\"'\s]{8,})[\"']", "Secret/Password"),
+    (r"(?i)\b\w*(api[_-]?key|apikey|access[_-]?token|auth[_-]?token)\w*\b[\"']?\]?\s*[:=]\s*[\"']([A-Za-z0-9_\-]{20,})[\"']", "API Key"),
+    (r"(?i)\b\w*(secret|password|passwd|pwd)\w*\b[\"']?\]?\s*[:=]\s*[\"']([^\"'\s]{8,})[\"']", "Secret/Password"),
 ]
 
 # Values that are obviously placeholders, not real secrets.
 PLACEHOLDER_RE = re.compile(
     r"(?i)(your[_-]?|example|changeme|change[_-]?me|placeholder|xxxx|dummy|sample|<[^>]+>|\$\{|\{\{|redacted|\*{4,})"
 )
+# KEY=value lines in .env files (values are usually unquoted)
+ENV_FILE_SECRET_RE = re.compile(
+    r"(?i)^\s*(?:export\s+)?([A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|PWD|CREDENTIALS?)[A-Z0-9_]*)\s*=\s*[\"']?([^\"'\s#]{8,})"
+)
+# Values that name an environment variable instead of holding a secret
+ENV_NAME_VALUE_RE = re.compile(r"^[A-Z][A-Z0-9]*(_[A-Z0-9]+)+$")
 ENV_REFERENCE_RE = re.compile(r"process\.env|os\.environ|os\.getenv|getenv\(|ENV\[|System\.getenv")
 
 
@@ -408,9 +430,15 @@ def run_secret_detection(path: str, ignore: list | None = None) -> list[Finding]
     findings: list[Finding] = []
     compiled = [(re.compile(p), kind) for p, kind in SECRET_PATTERNS]
 
-    for filepath in iter_files(path, SECRET_EXTENSIONS, ignore):
+    for filepath in iter_files(path, (), ignore):
         base = os.path.basename(filepath)
+        is_env_file = base == ".env" or base.startswith(".env.")
+        if not (is_env_file or filepath.endswith(SECRET_EXTENSIONS)):
+            continue
         if base.endswith((".example", ".sample", ".template")):
+            continue
+        # A git-ignored .env file is exactly where secrets belong
+        if is_env_file and git_ignored(filepath):
             continue
         lines = read_lines(filepath)
         if lines is None:
@@ -418,19 +446,21 @@ def run_secret_detection(path: str, ignore: list | None = None) -> list[Finding]
         for line_num, line in enumerate(lines, 1):
             if ENV_REFERENCE_RE.search(line):
                 continue
-            for regex, kind in compiled:
+            patterns = compiled + ([(ENV_FILE_SECRET_RE, "secret in a .env file that git does not ignore")] if is_env_file else [])
+            for regex, kind in patterns:
                 match = regex.search(line)
                 if not match:
                     continue
                 value = match.group(match.lastindex) if match.lastindex else match.group(0)
-                if PLACEHOLDER_RE.search(value):
+                if PLACEHOLDER_RE.search(value) or ENV_NAME_VALUE_RE.match(value):
                     continue
                 findings.append(Finding(
                     rule="secret-detection",
                     severity="critical",
                     line=line_num,
                     column=match.start() + 1,
-                    message=f"Potential hardcoded {kind} detected",
+                    message=(f"Potential hardcoded {kind} detected" if kind[0].isupper()
+                             else f"Potential {kind}"),
                     file=filepath,
                     category="security",
                     cwe="CWE-798",
@@ -438,4 +468,304 @@ def run_secret_detection(path: str, ignore: list | None = None) -> list[Finding]
                     tool="fixguard-secrets",
                 ))
                 break  # one finding per line is enough
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Python AST rules (unused imports, mutable default arguments)
+# ---------------------------------------------------------------------------
+
+MUTABLE_CALLS = {"list", "dict", "set", "defaultdict", "OrderedDict", "deque"}
+
+
+def _is_mutable_default(node: ast.AST) -> bool:
+    if isinstance(node, (ast.List, ast.Dict, ast.Set, ast.ListComp, ast.DictComp, ast.SetComp)):
+        return True
+    if isinstance(node, ast.Call):
+        func = node.func
+        name = func.id if isinstance(func, ast.Name) else func.attr if isinstance(func, ast.Attribute) else ""
+        return name in MUTABLE_CALLS
+    return False
+
+
+def _names_in_all(tree: ast.Module) -> set[str]:
+    exported: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.Assign, ast.AugAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            if any(isinstance(t, ast.Name) and t.id == "__all__" for t in targets):
+                for elt in getattr(node.value, "elts", []):
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+                        exported.add(elt.value)
+    return exported
+
+
+def _unused_imports(tree: ast.Module, source: str, filepath: str) -> list[Finding]:
+    """Module-level imports whose name never appears again (conservative)."""
+    if os.path.basename(filepath) == "__init__.py":
+        return []  # imports there are usually re-exports
+    used: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            used.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            root = node
+            while isinstance(root, ast.Attribute):
+                root = root.value
+            if isinstance(root, ast.Name):
+                used.add(root.id)
+    used |= _names_in_all(tree)
+    # Names used only inside string annotations still count as used
+    string_words = set(re.findall(r"[A-Za-z_]\w*", " ".join(
+        n.value for n in ast.walk(tree) if isinstance(n, ast.Constant) and isinstance(n.value, str)
+    )))
+
+    lines = source.splitlines()
+    findings: list[Finding] = []
+    for node in tree.body:  # only top-level imports; try/except imports are probes
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            continue
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        line_text = lines[node.lineno - 1] if node.lineno - 1 < len(lines) else ""
+        if "noqa" in line_text:
+            continue
+        for alias in node.names:
+            if alias.name == "*":
+                continue
+            bound = alias.asname or (alias.name.split(".")[0] if isinstance(node, ast.Import) else alias.name)
+            if bound in used or bound in string_words:
+                continue
+            findings.append(Finding(
+                rule="F401", severity="warning", line=node.lineno, column=(node.col_offset or 0) + 1,
+                message=f"'{alias.name}' imported but unused", file=filepath, category="lint",
+                tool="fixguard-builtin",
+            ))
+    return findings
+
+
+def run_python_ast_rules(path: str, ignore: list, unused_imports: bool = True) -> list[Finding]:
+    findings: list[Finding] = []
+    for filepath in iter_files(path, PY_EXTENSIONS, ignore):
+        lines = read_lines(filepath)
+        if lines is None:
+            continue
+        source = "".join(lines)
+        try:
+            tree = ast.parse(source, filename=filepath)
+        except (SyntaxError, ValueError):
+            continue
+        if unused_imports:
+            findings.extend(_unused_imports(tree, source, filepath))
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            defaults = list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]
+            for default in defaults:
+                if _is_mutable_default(default):
+                    findings.append(Finding(
+                        rule="B006", severity="warning", line=default.lineno, column=default.col_offset + 1,
+                        message="Mutable default argument is shared between calls; default to None instead",
+                        file=filepath, category="lint", tool="fixguard-builtin",
+                    ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# JS heuristics used when ESLint is not installed
+# ---------------------------------------------------------------------------
+
+DECLARATION_RE = re.compile(r"^\s*(const|let|var)\s+([A-Za-z_$][\w$]*)\s*=")
+# Lines that are a complete simple statement when they end without ';'
+SEMI_CANDIDATE_RE = re.compile(
+    r"^\s*(return\b.*|throw\b.*|(const|let|var)\s+[\w$]+\s*=.*|[\w$.\[\]]+\s*=[^=>].*|[\w$.]+\(.*\))$"
+)
+CONTINUATION_START = tuple(".?:+-*/%&|,)]=<>([`")
+CONTINUATION_END = tuple(",+-*/%&|=(<>[?:\\!")
+
+
+def _uses_semicolons(code_lines: list[str]) -> bool:
+    """True when the file's style is to end statements with ';'."""
+    ends = [ln.rstrip() for ln in code_lines if SEMI_CANDIDATE_RE.match(ln.rstrip().rstrip(";"))]
+    if len(ends) < 3:
+        return False
+    with_semi = sum(1 for ln in ends if ln.endswith(";"))
+    return with_semi / len(ends) >= 0.6
+
+
+def run_js_heuristics(path: str, ignore: list) -> list[Finding]:
+    """Unused variables and missing semicolons, conservatively."""
+    findings: list[Finding] = []
+    for filepath in iter_files(path, JS_EXTENSIONS, ignore):
+        lines = read_lines(filepath)
+        if lines is None:
+            continue
+        ext = os.path.splitext(filepath)[1]
+        raw_text = "".join(lines)
+        code = [blank_strings(_strip_comment(line.rstrip("\r\n"), ext)) for line in lines]
+
+        # no-unused-vars: the name never appears anywhere else in the file,
+        # including inside strings/templates (so `${name}` counts as a use).
+        for idx, line in enumerate(code):
+            match = DECLARATION_RE.match(line)
+            if not match or "export" in line.split(match.group(1))[0]:
+                continue
+            name = match.group(2)
+            if name.startswith("_"):
+                continue
+            if len(re.findall(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])", raw_text)) == 1:
+                findings.append(Finding(
+                    rule="no-unused-vars", severity="warning", line=idx + 1, column=match.start(2) + 1,
+                    message=f"'{name}' is assigned a value but never used", file=filepath,
+                    category="lint", tool="fixguard-builtin",
+                ))
+
+        if not _uses_semicolons(code):
+            continue
+        for idx, line in enumerate(code):
+            body = line.rstrip()
+            if not body or body.endswith((";", "{", "}")) or body.endswith(CONTINUATION_END + ("{",)):
+                continue
+            if not SEMI_CANDIDATE_RE.match(body) or body.count("(") != body.count(")") \
+                    or body.count("[") != body.count("]") or body.count("{") != body.count("}"):
+                continue
+            prev = next((c.rstrip() for c in reversed(code[:idx]) if c.strip()), "")
+            if prev.endswith(CONTINUATION_END):
+                continue
+            following = next((c.strip() for c in code[idx + 1:] if c.strip()), "")
+            if following.startswith(CONTINUATION_START):
+                continue
+            findings.append(Finding(
+                rule="semi", severity="info", line=idx + 1, column=len(body) + 1,
+                message="Missing semicolon", file=filepath, category="lint", tool="fixguard-builtin",
+            ))
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# Infrastructure files: Dockerfiles and docker-compose
+# ---------------------------------------------------------------------------
+
+DOCKER_SECRET_NAME = re.compile(r"(?i)(PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_?KEY|ACCESS_?KEY)")
+
+
+def _is_dockerfile(name: str) -> bool:
+    lower = name.lower()
+    return lower == "dockerfile" or lower.startswith("dockerfile.") or lower.endswith(".dockerfile")
+
+
+def _is_compose_file(name: str) -> bool:
+    lower = name.lower()
+    return lower.endswith((".yml", ".yaml")) and (lower.startswith("docker-compose") or lower.startswith("compose."))
+
+
+def _infra_finding(rule, severity, line, message, filepath, cwe="", owasp="", category="security") -> Finding:
+    return Finding(rule=rule, severity=severity, line=line, column=1, message=message, file=filepath,
+                   category=category, cwe=cwe, owasp=owasp, tool="fixguard-infra")
+
+
+def check_dockerfile(filepath: str) -> list[Finding]:
+    lines = read_lines(filepath)
+    if lines is None:
+        return []
+    findings: list[Finding] = []
+    stages: set[str] = set()
+    last_from = 0
+    last_user: tuple[int, str] | None = None
+
+    # Join "\"-continued lines but keep the first line number
+    logical: list[tuple[int, str]] = []
+    buffer, start = "", 0
+    for num, raw in enumerate(lines, 1):
+        text = raw.rstrip("\r\n")
+        if not buffer:
+            start = num
+        if text.rstrip().endswith("\\"):
+            buffer += text.rstrip()[:-1] + " "
+            continue
+        logical.append((start, buffer + text))
+        buffer = ""
+    if buffer:
+        logical.append((start, buffer))
+
+    for num, text in logical:
+        stripped = text.strip()
+        if not stripped or stripped.startswith("#") or "fixguard-ignore" in stripped:
+            continue
+        instruction = stripped.split(None, 1)[0].upper()
+        args = stripped[len(instruction):].strip()
+
+        if instruction == "FROM":
+            last_from, last_user = num, None
+            parts = [p for p in args.split() if not p.startswith("--")]
+            image = parts[0] if parts else ""
+            if len(parts) >= 3 and parts[1].lower() == "as":
+                stages.add(parts[2].lower())
+            if image.lower() in stages or image == "scratch" or "$" in image or "@sha256:" in image:
+                continue
+            tag = image.rsplit(":", 1)[1] if ":" in image.rsplit("/", 1)[-1] else ""
+            if not tag or tag == "latest":
+                findings.append(_infra_finding(
+                    "docker-unpinned-image", "warning", num,
+                    f"Base image '{image}' is not pinned to a version (builds are not reproducible)",
+                    filepath, "CWE-1357", "A06:2021"))
+        elif instruction == "USER":
+            last_user = (num, args.split(":")[0].strip())
+        elif instruction in ("ENV", "ARG"):
+            for key, value in re.findall(r"([A-Za-z_][\w]*)\s*[= ]\s*(\"[^\"]*\"|'[^']*'|\S+)?", args):
+                value = (value or "").strip("\"'")
+                if DOCKER_SECRET_NAME.search(key) and value and not value.startswith("$") \
+                        and not PLACEHOLDER_RE.search(value):
+                    findings.append(_infra_finding(
+                        "docker-secret-in-env", "critical", num,
+                        f"Secret '{key}' is baked into the image with {instruction} (visible in image history)",
+                        filepath, "CWE-798", "A07:2021"))
+                    break
+        elif instruction == "RUN":
+            if re.search(r"\b(curl|wget)\b[^|;&]*\|\s*(sudo\s+)?(ba|z|da)?sh\b", args):
+                findings.append(_infra_finding(
+                    "docker-curl-pipe-shell", "error", num,
+                    "Downloaded script is piped straight into a shell without verification",
+                    filepath, "CWE-494", "A08:2021"))
+        elif instruction == "ADD" and re.search(r"https?://", args):
+            findings.append(_infra_finding(
+                "docker-add-remote-url", "info", num,
+                "ADD with a remote URL skips checksum verification; prefer COPY or a verified download",
+                filepath, "CWE-494", "A08:2021"))
+
+    if last_from and (last_user is None or last_user[1] in ("root", "0")):
+        line = last_user[0] if last_user else last_from
+        findings.append(_infra_finding(
+            "docker-runs-as-root", "warning", line,
+            "Container runs as root; add a non-root USER to the final stage",
+            filepath, "CWE-250", "A05:2021"))
+    return findings
+
+
+def check_compose_file(filepath: str) -> list[Finding]:
+    lines = read_lines(filepath)
+    if lines is None:
+        return []
+    findings: list[Finding] = []
+    for num, raw in enumerate(lines, 1):
+        text = raw.split("#", 1)[0]
+        if re.search(r"^\s*privileged\s*:\s*true\b", text, re.I):
+            findings.append(_infra_finding(
+                "compose-privileged", "error", num,
+                "Container runs in privileged mode (full access to the host)", filepath, "CWE-250", "A05:2021"))
+        if re.search(r"/var/run/docker\.sock", text):
+            findings.append(_infra_finding(
+                "compose-docker-socket", "error", num,
+                "Docker socket mounted into a container (gives control of the host)", filepath, "CWE-250", "A05:2021"))
+    return findings
+
+
+def run_infra_checks(path: str, ignore: list | None = None) -> list[Finding]:
+    findings: list[Finding] = []
+    for filepath in iter_files(path, (), ignore or []):
+        name = os.path.basename(filepath)
+        if _is_dockerfile(name):
+            findings.extend(check_dockerfile(filepath))
+        elif _is_compose_file(name):
+            findings.extend(check_compose_file(filepath))
     return findings

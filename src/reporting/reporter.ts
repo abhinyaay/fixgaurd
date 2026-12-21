@@ -118,6 +118,8 @@ export function generateMarkdownReport(data: RunRecord): string {
     lines.push(`| 🟡 Warning | ${counts.warning} |`);
     lines.push(`| 🔵 Info | ${counts.info} |`);
     if (data.suppressedCount) lines.push('', `_${data.suppressedCount} finding(s) suppressed by configuration or inline comments._`);
+    if (data.baselinedCount) lines.push('', `_${data.baselinedCount} known finding(s) hidden by the baseline._`);
+    if (data.changedScope) lines.push('', `_Limited to ${data.changedScope.files} file(s) changed since ${data.changedScope.ref}._`);
     lines.push('');
 
     const security = data.findings.filter(isSecurityFinding);

@@ -17,9 +17,6 @@ Test types:
 
 from __future__ import annotations
 
-import os
-import re
-from typing import Any
 from dataclasses import dataclass, asdict
 
 

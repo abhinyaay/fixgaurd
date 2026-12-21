@@ -25,7 +25,7 @@ from dataclasses import asdict, dataclass
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from common import iter_files, make_unified_diff, read_lines, sha256_text  # noqa: E402
+from common import env_var_name, iter_files, make_unified_diff, read_lines, sha256_text  # noqa: E402
 
 CODE_EXTENSIONS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".py", ".html", ".jinja", ".j2")
 
@@ -342,15 +342,17 @@ def generate_env_var_patch(file: str, line_num: int) -> dict | None:
         return None
 
     original_line = lines[line_num - 1]
-    match = re.search(r'(\w+)\s*[:=]\s*(["\'])([A-Za-z0-9_\-]{10,})\2', original_line)
+    match = re.search(r'(\w+)["\']?\]?\s*[:=]\s*(["\'])([A-Za-z0-9_\-]{10,})\2', original_line)
     if not match:
         return None
 
-    var_name = match.group(1).upper()
+    var_name = env_var_name(match.group(1))
     literal = match.group(2) + match.group(3) + match.group(2)
     if file.endswith((".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")):
         replacement = f"process.env.{var_name}"
     elif file.endswith(".py"):
+        if not any(re.match(r"^\s*import\s+(.*,\s*)?os(\s*,.*)?\s*$", ln) for ln in lines):
+            return None  # needs 'import os' first
         replacement = f'os.environ.get("{var_name}")'
     else:
         return None

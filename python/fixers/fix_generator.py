@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from common import make_unified_diff, read_lines, sha256_text  # noqa: E402
+from common import env_var_name, make_unified_diff, read_lines, sha256_text  # noqa: E402
 
 
 @dataclass
@@ -77,6 +77,11 @@ FIX_TEMPLATES = {
     "insecure-secret-handling": {"description": "Move hardcoded secret to an environment variable", "confidence": 0.7, "fix_type": "env_variable"},
     "sql-injection": {"description": "Use a parameterized query", "confidence": 0.6, "fix_type": "manual"},
     "potential-xss": {"description": "Sanitize user input", "confidence": 0.6, "fix_type": "manual"},
+    # yaml.safe_load rejects custom tags that yaml.load accepted
+    "B506": {"description": "Use yaml.safe_load", "confidence": 0.85, "fix_type": "yaml_safe_load"},
+    "B501": {"description": "Re-enable TLS certificate verification", "confidence": 0.8, "fix_type": "enable_tls_verify"},
+    "tls-verification-disabled": {"description": "Re-enable TLS certificate verification", "confidence": 0.8, "fix_type": "enable_tls_verify"},
+    "B201": {"description": "Read debug mode from the FLASK_DEBUG environment variable", "confidence": 0.7, "fix_type": "debug_from_env"},
 }
 
 
@@ -124,8 +129,14 @@ def _apply_fix(lines: list[str], idx: int, fix_type: str, file: str) -> list[str
             return None
         del new[idx]
     elif fix_type == "remove_single_import":
-        if not re.match(r"^\s*(import\s+[\w.]+(\s+as\s+\w+)?|from\s+[\w.]+\s+import\s+\w+(\s+as\s+\w+)?)\s*$", body):
+        match = re.match(r"^\s*(?:import\s+([\w.]+)(?:\s+as\s+(\w+))?|from\s+[\w.]+\s+import\s+(\w+)(?:\s+as\s+(\w+))?)\s*$", body)
+        if not match:
             return None  # multi-name imports need a human
+        bound = match.group(2) or match.group(4) or match.group(3) or (match.group(1) or "").split(".")[0]
+        # Earlier fixes in this run may have started using the name (e.g. os.environ)
+        rest = "".join(line for i, line in enumerate(lines) if i != idx)
+        if re.search(r"(?<![\w.])" + re.escape(bound) + r"\b", rest):
+            return None
         del new[idx]
     elif fix_type == "remove_blank_line":
         if body.strip():
@@ -160,22 +171,40 @@ def _apply_fix(lines: list[str], idx: int, fix_type: str, file: str) -> list[str
         replaced = re.sub(r"==\s*(True|False)\b", r"is \1", replaced)
         new[idx] = replaced + eol
     elif fix_type == "env_variable":
-        match = re.search(r"(\w+)[\"']?\s*[:=]\s*([\"'])([^\"']+)\2", body)
+        match = re.search(r"(\w+)[\"']?\]?\s*[:=]\s*([\"'])([^\"']+)\2", body)
         if not match:
             return None
-        var_name = re.sub(r"(?<!^)(?=[A-Z])", "_", match.group(1)).upper()
+        var_name = env_var_name(match.group(1))
         literal = match.group(0)[match.start(2) - match.start(0):]
         if file.endswith(".py"):
+            if not _imports_os(lines):
+                return None  # adding an import would shift the lines of later fixes
             replacement = f'os.environ.get("{var_name}")'
         elif file.endswith((".js", ".ts", ".jsx", ".tsx", ".mjs", ".cjs")):
             replacement = f"process.env.{var_name}"
         else:
             return None  # JSON / YAML etc: no safe in-place replacement
         new[idx] = body.replace(literal, replacement, 1) + eol
+    elif fix_type == "yaml_safe_load":
+        if "Loader" in body:
+            return None  # an explicit loader needs a human decision
+        new[idx] = re.sub(r"\byaml\.load\s*\(", "yaml.safe_load(", body, count=1) + eol
+    elif fix_type == "enable_tls_verify":
+        replaced = re.sub(r"\bverify\s*=\s*False\b", "verify=True", body)
+        replaced = re.sub(r"\brejectUnauthorized\s*:\s*false\b", "rejectUnauthorized: true", replaced)
+        new[idx] = replaced + eol
+    elif fix_type == "debug_from_env":
+        if not file.endswith(".py") or not _imports_os(lines):
+            return None
+        new[idx] = re.sub(r"\bdebug\s*=\s*True\b", 'debug=os.environ.get("FLASK_DEBUG") == "1"', body, count=1) + eol
     else:  # "manual" or unknown
         return None
 
     return new if new != lines else None
+
+
+def _imports_os(lines: list[str]) -> bool:
+    return any(re.match(r"^\s*import\s+(.*,\s*)?os(\s*,.*)?\s*$|^\s*import\s+os\s+as\s+os\b", ln) for ln in lines)
 
 
 def generate_fix(file: str, finding: dict, mode: str) -> dict | None:
@@ -212,8 +241,6 @@ def generate_fix(file: str, finding: dict, mode: str) -> dict | None:
         return None
 
     description = template["description"]
-    if template["fix_type"] == "env_variable" and file.endswith(".py"):
-        description += " (make sure 'import os' is present)"
 
     original_text = "".join(lines)
     return asdict(Patch(
